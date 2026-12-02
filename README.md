@@ -13,6 +13,7 @@ GPX Track Splitter helpt je bij het plannen van meerdaagse tochten:
 - GPX-bestanden laden en op een interactieve kaart tonen
 - De route in dagetappes verdelen, met de hand of automatisch
 - Per etappe afstand, hoogtemeters, equivalente kilometers en stapduur berekenen
+- De route in 3D bekijken, met de hoogte uitvergroot
 - Rekening houden met je trainingsniveau en rugzakgewicht
 - Overnachtingen en rustpunten markeren (camping, hotel, wildkamperen, ...)
 - Elke dagetappe exporteren als GPX voor je horloge, OsmAnd, Komoot of Garmin
@@ -55,7 +56,21 @@ Opgeslagen gebieden staan met een stippellijn op de kaart. In "Opgeslagen gebied
 
 > De tegels komen van vrijwilligers van OpenStreetMap. Download alleen het gebied dat je echt nodig hebt - zie de [tile usage policy](https://operations.osmfoundation.org/policies/tiles/).
 
-### 7. Onderweg
+### 7. In 3D bekijken
+Met de **3D**-knop (of de toets `3`) klapt de route open als een lint dat met de hoogte meegaat: zo zie je in
+een oogopslag waar de klimmen zitten en hoe steil ze zijn. De dagen houden dezelfde kleur als op de kaart en
+worden met een streep gescheiden; klik een dag in de legende aan om erop in te zoomen.
+
+- **Slepen** (links of rechts) draait en kantelt
+- **Scrollen** of knijpen zoomt
+- **Shift + slepen** of de middelste muisknop verschuift
+- **Hoogte** vergroot het reliëf uit; `Beginstand` zet de camera terug
+- Wijs een punt aan en je ziet de hoogte, de afgelegde afstand en de dag
+
+De weergave rekent met de hoogtes uit het GPX-bestand zelf. Het is dus je route in reliëf, geen terreinkaart:
+de bergen naast het pad staan er niet bij.
+
+### 8. Onderweg
 **GPS** toont je positie met een nauwkeurigheidscirkel, **Volgen** laat de kaart meebewegen. Onderaan verschijnt hoever het nog is tot het volgende punt op je route, en of je offline bent.
 
 ## Sneltoetsen
@@ -65,6 +80,7 @@ Opgeslagen gebieden staan met een stippellijn op de kaart. In "Opgeslagen gebied
 | `A` | Punt toevoegen aan/uit |
 | `L` | GPS aan/uit |
 | `F` | Hele route in beeld |
+| `3` | 3D-weergave aan/uit |
 | `Ctrl+Z` | Ongedaan maken |
 | `Esc` | Modus of venster sluiten |
 
@@ -102,6 +118,7 @@ De grenzen schuiven mee met je trainingsniveau:
 
 - Pure HTML/CSS/JavaScript, geen frameworks en geen buildstap
 - [Leaflet.js](https://leafletjs.com/) met OpenStreetMap-tegels
+- De 3D-weergave tekent zelf op een canvas, zonder extra bibliotheek
 - IndexedDB voor offline tegels en de automatisch bewaarde sessie
 - localStorage voor instellingen
 - Service worker voor de app zelf (relatieve paden, werkt dus ook onder een submap zoals GitHub Pages)

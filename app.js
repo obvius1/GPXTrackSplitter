@@ -4,7 +4,7 @@
    etappe en bewaart kaarttegels offline.
    ============================================================ */
 
-const APP_VERSION = '3.0';
+const APP_VERSION = '3.1';
 
 /* ---------- Status ---------- */
 let map = null;
@@ -776,6 +776,7 @@ function renderTrackList() {
         list.appendChild(buildEmptyState());
         $('panelCount').textContent = '0';
         updateRouteSummary();
+        refresh3DScene();
         return;
     }
 
@@ -934,6 +935,7 @@ function renderTrackList() {
     }
 
     updateRouteSummary(totals, segments.length);
+    refresh3DScene();
 }
 
 function buildEmptyState() {
@@ -977,7 +979,8 @@ function updateRouteSummary(totals, dayCount) {
 function updateControls() {
     const hasRoute = gpxData.length > 0;
     ['addPointBtn', 'fitRouteBtn', 'clearBtn', 'saveProjectBtn', 'exportGpxBtn', 'autoSplitBtn',
-     'menuSaveProject', 'menuExportGpx', 'menuAutoSplit', 'menuClear', 'routeBufferBtn'].forEach(id => {
+     'menuSaveProject', 'menuExportGpx', 'menuAutoSplit', 'menuClear', 'routeBufferBtn',
+     'view3dBtn', 'menuView3d'].forEach(id => {
         const el = $(id);
         if (el) el.disabled = !hasRoute;
     });
@@ -2225,6 +2228,814 @@ async function loadStorageInfo() {
 }
 
 /* ============================================================
+   3D-weergave
+
+   Leaflet kantelt niet, en een kaart in perspectief zou een andere
+   kaartbibliotheek vragen - en daarmee het hele offline-tegelsysteem.
+   Daarom staat het reliëf in een eigen venster: de route als een lint
+   dat met de hoogte meegaat, hier zelf op een canvas geprojecteerd.
+   Geen extra bibliotheek, dus ook offline gewoon beschikbaar.
+   ============================================================ */
+
+const V3D_MAX_SAMPLES = 1200;
+const V3D_FOV = 0.85;        // kijkhoek in radialen
+const V3D_NEAR = 2;          // meter voor de camera; daarachter tekenen we niet
+const V3D_LIGHT = { x: -0.51, y: -0.86 };   // vaste lichtrichting, horizontaal
+
+let v3d = {
+    open: false,
+    canvas: null,
+    ctx: null,
+    width: 0, height: 0, dpr: 1,
+    samples: [],      // {x, y, e, ele, km, seg, brk} - x/y in meter vanaf het midden
+    screen: [],       // geprojecteerde toppunten van de laatste tekening
+    segments: [],     // {start, end, color, label, km, gain}
+    pins: [],         // {x, y, e, icon, label, small}
+    extent: { x: 1, y: 1 },
+    span: 1000,
+    midE: 0,
+    exaggeration: 3,
+    camera: { az: 0.7, pitch: 0.42, dist: 1500, panX: 0, panY: 0 },
+    offset: { x: 0, y: 0 },   // verschuiving in beeldpunten, voor het inkaderen
+    home: null,
+    pointers: new Map(),
+    drag: null,
+    pinch: 0,
+    hover: null,
+    frame: 0
+};
+
+/* ---------- Kleuren ---------- */
+
+function v3dRgb(color) {
+    const value = (color || '').trim();
+
+    if (value.startsWith('#')) {
+        const hex = value.slice(1);
+        const full = hex.length === 3 ? hex.split('').map(c => c + c).join('') : hex.slice(0, 6);
+        const n = parseInt(full, 16);
+        if (full.length === 6 && !isNaN(n)) return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+    }
+
+    const parts = value.match(/\d+(?:\.\d+)?/g);
+    if (parts && parts.length >= 3) return { r: +parts[0], g: +parts[1], b: +parts[2] };
+
+    return { r: 37, g: 99, b: 235 };
+}
+
+function v3dMix(a, b, t) {
+    return { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t };
+}
+
+function v3dCss(c) {
+    const f = (v) => Math.round(Math.min(255, Math.max(0, v)));
+    return `rgb(${f(c.r)},${f(c.g)},${f(c.b)})`;
+}
+
+/* ---------- De route omzetten naar een scène ---------- */
+
+function build3DScene(keepCamera = false) {
+    if (gpxData.length < 2) {
+        v3d.samples = [];
+        v3d.segments = [];
+        v3d.pins = [];
+        return false;
+    }
+
+    const smoothed = trackSmoothed();
+
+    // Dezelfde dagen en kleuren als in het paneel
+    const segments = getSegments().map((segment, index, all) => {
+        const points = gpxData.slice(segment.start, segment.end + 1);
+        const stats = calculateSegmentStats(points, segment.start);
+        return {
+            start: segment.start,
+            end: segment.end,
+            color: cssVar(getDifficulty(stats.equivalentKm).varName),
+            label: all.length === 1 ? 'Volledige route' : `Dag ${index + 1}`,
+            km: stats.distance,
+            gain: stats.elevationGain
+        };
+    });
+
+    // Niet elk punt tekenen, maar wel de dagovergangen, de breuken tussen
+    // trackdelen en het begin- en eindpunt: daar mag niets verschuiven.
+    const keep = new Set([0, gpxData.length - 1]);
+    segments.forEach(s => { keep.add(s.start); keep.add(s.end); });
+    for (let i = 1; i < gpxData.length; i++) {
+        if (gpxData[i].brk) { keep.add(i - 1); keep.add(i); }
+    }
+    const step = Math.max(1, Math.ceil(gpxData.length / V3D_MAX_SAMPLES));
+    for (let i = 0; i < gpxData.length; i += step) keep.add(i);
+    const indices = Array.from(keep).sort((a, b) => a - b);
+
+    // Afgelegde afstand tot elk punt, voor het leesvenstertje
+    const cumulative = new Array(gpxData.length).fill(0);
+    for (let i = 1; i < gpxData.length; i++) {
+        cumulative[i] = cumulative[i - 1] + (gpxData[i].brk ? 0 : calculateDistance(gpxData[i - 1], gpxData[i]));
+    }
+
+    let minLat = Infinity, maxLat = -Infinity, minLon = Infinity, maxLon = -Infinity;
+    let minEle = Infinity, maxEle = -Infinity;
+
+    for (let i = 0; i < gpxData.length; i++) {
+        const p = gpxData[i];
+        if (p.lat < minLat) minLat = p.lat;
+        if (p.lat > maxLat) maxLat = p.lat;
+        if (p.lon < minLon) minLon = p.lon;
+        if (p.lon > maxLon) maxLon = p.lon;
+        if (smoothed[i] < minEle) minEle = smoothed[i];
+        if (smoothed[i] > maxEle) maxEle = smoothed[i];
+    }
+
+    const lat0 = (minLat + maxLat) / 2;
+    const lon0 = (minLon + maxLon) / 2;
+    const mPerLat = 110540;
+    const mPerLon = 111320 * Math.cos(lat0 * Math.PI / 180);
+    const toLocal = (p) => ({ x: (p.lon - lon0) * mPerLon, y: (p.lat - lat0) * mPerLat });
+
+    // De bodem ligt een eindje onder het laagste punt, zodat het lint
+    // overal hoogte heeft en de route niet in de grond verdwijnt.
+    const range = Math.max(1, maxEle - minEle);
+    const groundEle = minEle - Math.max(20, range * 0.12);
+
+    let segPtr = 0;
+    const samples = indices.map(i => {
+        while (segPtr < segments.length - 1 && i >= segments[segPtr].end) segPtr++;
+        const local = toLocal(gpxData[i]);
+        return {
+            x: local.x,
+            y: local.y,
+            e: smoothed[i] - groundEle,
+            ele: smoothed[i],
+            km: cumulative[i],
+            seg: segPtr,
+            brk: !!gpxData[i].brk
+        };
+    });
+
+    const pins = splitMarkers.map(marker => {
+        const i = Math.min(Math.max(marker.pointIndex, 0), gpxData.length - 1);
+        const local = toLocal(gpxData[i]);
+        const cfg = markerTypes[marker.markerType] || markerTypes.split;
+        return {
+            x: local.x,
+            y: local.y,
+            e: smoothed[i] - groundEle,
+            icon: cfg.icon,
+            label: marker.markerName || cfg.name
+        };
+    });
+
+    const first = samples[0];
+    const last = samples[samples.length - 1];
+    pins.unshift({ x: first.x, y: first.y, e: first.e, icon: '▶', label: 'Start', small: true });
+    pins.push({ x: last.x, y: last.y, e: last.e, icon: '■', label: 'Eind', small: true });
+
+    const width = (maxLon - minLon) * mPerLon;
+    const height = (maxLat - minLat) * mPerLat;
+
+    v3d.samples = samples;
+    v3d.segments = segments;
+    v3d.pins = pins;
+    v3d.extent = { x: width, y: height };
+    v3d.span = Math.max(300, width, height);
+    v3d.midE = (minEle + maxEle) / 2 - groundEle;
+
+    // Een overdrijving die het reliëf laat zien zonder er een karikatuur van
+    // te maken: het hoogteverschil wordt ongeveer een zevende van de breedte.
+    const natural = Math.round(((v3d.span * 0.14) / range) * 2) / 2;
+    v3d.home = {
+        az: v3dBestAzimuth(samples),
+        pitch: 0.42,
+        dist: v3d.span * 1.45,
+        exaggeration: Math.min(20, Math.max(1, natural || 1))
+    };
+
+    if (!keepCamera) v3dResetCamera();
+    return true;
+}
+
+/**
+ * Een beginhoek haaks op de hoofdrichting van de route: anders kijk je in de
+ * lengte en valt het hele profiel in elkaar. De camera komt aan de zuidkant
+ * te staan, zodat het noorden bovenaan ligt zoals op de kaart.
+ */
+function v3dBestAzimuth(samples) {
+    let mx = 0, my = 0;
+    for (const s of samples) { mx += s.x; my += s.y; }
+    mx /= samples.length;
+    my /= samples.length;
+
+    let xx = 0, xy = 0, yy = 0;
+    for (const s of samples) {
+        const dx = s.x - mx, dy = s.y - my;
+        xx += dx * dx; xy += dx * dy; yy += dy * dy;
+    }
+
+    const angle = 0.5 * Math.atan2(2 * xy, xx - yy);     // hoofdrichting van de route
+    let ux = Math.sin(angle), uy = -Math.cos(angle);     // haaks erop
+    if (uy > 0) { ux = -ux; uy = -uy; }                  // liefst vanuit het zuiden
+
+    // Een kwartslag erbij: recht van opzij is een plat profiel, schuin erop
+    // zie je de bochten én de hoogte.
+    return Math.atan2(ux, uy) + 0.45;
+}
+
+/** Het stuk canvas waar geen kop of bedieningskaart overheen ligt. */
+function v3dFreeArea() {
+    const top = 56;
+    let bottom = v3d.height;
+
+    // Op een smal scherm staan de kaartjes onder elkaar over de volle breedte
+    if (v3d.width <= 700) {
+        const bar = document.querySelector('.view3d-bottom');
+        const height = bar ? bar.getBoundingClientRect().height : 0;
+        bottom -= Math.min(height, v3d.height * 0.5);
+    }
+
+    return { top, bottom, middle: (top + bottom) / 2, height: Math.max(80, bottom - top) };
+}
+
+/**
+ * Camera zo leggen dat de hele route in beeld past. De projectie is niet
+ * lineair, dus we meten en sturen een paar keer bij; de laatste rondes
+ * verschuiven alleen nog, zodat het midden ook echt het midden is.
+ */
+function v3dFitCamera(margin = 0.86, onlySegment = null) {
+    const pool = onlySegment == null ? v3d.samples : v3d.samples.filter(s => s.seg === onlySegment);
+    if (!v3d.width || !v3d.height || pool.length < 2) return;
+
+    const area = v3dFreeArea();
+
+    // De camera kijkt naar het zwaartepunt van de route; wat dan nog scheef
+    // staat zetten we recht met een verschuiving in beeldpunten. Dat is exact,
+    // waar schuiven over de grond met de hoek mee steeds iets mist.
+    v3d.offset = { x: 0, y: 0 };
+    let mx = 0, my = 0;
+    for (const s of pool) { mx += s.x; my += s.y; }
+    v3d.camera.panX = mx / pool.length;
+    v3d.camera.panY = my / pool.length;
+
+    const measure = () => {
+        const view = v3dView();
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, seen = 0;
+
+        for (const s of pool) {
+            const p = v3dProject(view, s.x, s.y, s.e * v3d.exaggeration);
+            if (!p) continue;
+            seen++;
+            if (p.x < minX) minX = p.x;
+            if (p.x > maxX) maxX = p.x;
+            if (p.y < minY) minY = p.y;
+            if (p.y > maxY) maxY = p.y;
+        }
+        return seen < 2 ? null : { minX, maxX, minY, maxY };
+    };
+
+    for (let pass = 0; pass < 5; pass++) {
+        const box = measure();
+        if (!box) { v3dZoom(1.6); continue; }
+
+        v3d.offset.x += v3d.width / 2 - (box.minX + box.maxX) / 2;
+        v3d.offset.y += area.middle - (box.minY + box.maxY) / 2;
+
+        if (pass === 4) break;       // laatste ronde alleen nog rechtzetten
+        v3dZoom(Math.max(0.2, Math.min(5, Math.max(
+            (box.maxX - box.minX) / (v3d.width * margin),
+            (box.maxY - box.minY) / (area.height * margin)
+        ))));
+    }
+}
+
+function v3dResetCamera() {
+    const home = v3d.home;
+    if (!home) return;
+
+    v3d.camera = { az: home.az, pitch: home.pitch, dist: home.dist, panX: 0, panY: 0 };
+    v3d.offset = { x: 0, y: 0 };
+    v3d.exaggeration = home.exaggeration;
+    v3dSyncExag();
+    v3dFitCamera();
+}
+
+function v3dSyncExag() {
+    const input = $('view3dExag');
+    if (!input) return;
+
+    input.value = String(v3d.exaggeration);
+    $('view3dExagOut').textContent = `×${nf(v3d.exaggeration, v3d.exaggeration % 1 ? 1 : 0)}`;
+}
+
+/* ---------- Camera en projectie ---------- */
+
+function v3dView() {
+    const cam = v3d.camera;
+    const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+    const ca = Math.cos(cam.az), sa = Math.sin(cam.az);
+
+    const dir = { x: cp * sa, y: cp * ca, z: sp };       // van het doel naar de camera
+    const target = { x: cam.panX, y: cam.panY, z: v3d.midE * v3d.exaggeration };
+    const eye = {
+        x: target.x + dir.x * cam.dist,
+        y: target.y + dir.y * cam.dist,
+        z: target.z + dir.z * cam.dist
+    };
+
+    const f = { x: -dir.x, y: -dir.y, z: -dir.z };       // kijkrichting
+    const rl = Math.hypot(f.x, f.y) || 1;
+    const right = { x: f.y / rl, y: -f.x / rl, z: 0 };
+    const up = {
+        x: right.y * f.z - right.z * f.y,
+        y: right.z * f.x - right.x * f.z,
+        z: right.x * f.y - right.y * f.x
+    };
+
+    return { eye, f, right, up, focal: (v3d.height / 2) / Math.tan(V3D_FOV / 2), far: cam.dist * 2.6 };
+}
+
+function v3dProject(view, x, y, z) {
+    const vx = x - view.eye.x, vy = y - view.eye.y, vz = z - view.eye.z;
+    const depth = vx * view.f.x + vy * view.f.y + vz * view.f.z;
+    if (depth < V3D_NEAR) return null;
+
+    const k = view.focal / depth;
+    return {
+        x: v3d.width / 2 + v3d.offset.x + (vx * view.right.x + vy * view.right.y + vz * view.right.z) * k,
+        y: v3d.height / 2 + v3d.offset.y - (vx * view.up.x + vy * view.up.y + vz * view.up.z) * k,
+        depth
+    };
+}
+
+/* ---------- Tekenen ---------- */
+
+function schedule3DRender() {
+    if (!v3d.open || v3d.frame) return;
+    v3d.frame = requestAnimationFrame(render3D);
+}
+
+function render3D() {
+    v3d.frame = 0;
+    const ctx = v3d.ctx;
+    if (!ctx) return;
+
+    const w = v3d.width, h = v3d.height;
+    const fog = v3dRgb(cssVar('--bg'));
+    const high = v3dRgb(cssVar('--surface-2'));
+    const line = v3dRgb(cssVar('--border-strong'));
+    const white = { r: 255, g: 255, b: 255 };
+
+    ctx.setTransform(v3d.dpr, 0, 0, v3d.dpr, 0, 0);
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'butt';
+
+    const sky = ctx.createLinearGradient(0, 0, 0, h);
+    sky.addColorStop(0, v3dCss(v3dMix(high, fog, 0.1)));
+    sky.addColorStop(1, v3dCss(fog));
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, w, h);
+
+    const samples = v3d.samples;
+    if (samples.length < 2) return;
+
+    const view = v3dView();
+    const exag = v3d.exaggeration;
+
+    /* Bodemraster, zodat je ziet hoe ver alles uit elkaar ligt */
+    const steps = [50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000];
+    const grid = steps.find(s => v3d.span / s <= 12) || 100000;
+    const halfX = Math.max(v3d.extent.x, v3d.span * 0.4) * 0.58;
+    const halfY = Math.max(v3d.extent.y, v3d.span * 0.4) * 0.58;
+
+    ctx.strokeStyle = v3dCss(v3dMix(line, fog, 0.5));
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let x = Math.ceil(-halfX / grid) * grid; x <= halfX; x += grid) {
+        const a = v3dProject(view, x, -halfY, 0);
+        const b = v3dProject(view, x, halfY, 0);
+        if (a && b) { ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); }
+    }
+    for (let y = Math.ceil(-halfY / grid) * grid; y <= halfY; y += grid) {
+        const a = v3dProject(view, -halfX, y, 0);
+        const b = v3dProject(view, halfX, y, 0);
+        if (a && b) { ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); }
+    }
+    ctx.stroke();
+
+    /* Schaduw van de route op de grond: het plattegrondlijntje */
+    ctx.strokeStyle = v3dCss(v3dMix(line, fog, 0.1));
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    let pen = false;
+    for (let i = 0; i < samples.length; i++) {
+        const p = v3dProject(view, samples[i].x, samples[i].y, 0);
+        if (!p) { pen = false; continue; }
+        if (!pen || samples[i].brk) { ctx.moveTo(p.x, p.y); pen = true; }
+        else ctx.lineTo(p.x, p.y);
+    }
+    ctx.stroke();
+
+    /* Het lint zelf: per stukje een staand vlak, van ver naar dichtbij */
+    const top = new Array(samples.length);
+    const base = new Array(samples.length);
+    for (let i = 0; i < samples.length; i++) {
+        top[i] = v3dProject(view, samples[i].x, samples[i].y, samples[i].e * exag);
+        base[i] = v3dProject(view, samples[i].x, samples[i].y, 0);
+    }
+    v3d.screen = top;
+
+    const quads = [];
+    for (let i = 0; i < samples.length - 1; i++) {
+        if (samples[i + 1].brk) continue;
+        if (!top[i] || !top[i + 1] || !base[i] || !base[i + 1]) continue;
+        quads.push({ i, depth: (top[i].depth + top[i + 1].depth) * 0.5 });
+    }
+    quads.sort((a, b) => b.depth - a.depth);
+
+    const colors = v3d.segments.map(s => v3dRgb(s.color));
+
+    for (const quad of quads) {
+        const i = quad.i;
+        const a = samples[i], b = samples[i + 1];
+
+        // Normaal van het vlak, altijd naar de camera gedraaid
+        let nx = b.y - a.y, ny = a.x - b.x;
+        const nl = Math.hypot(nx, ny) || 1;
+        nx /= nl; ny /= nl;
+        if (nx * (view.eye.x - a.x) + ny * (view.eye.y - a.y) < 0) { nx = -nx; ny = -ny; }
+
+        const lambert = Math.max(0, nx * V3D_LIGHT.x + ny * V3D_LIGHT.y);
+        // Om en om iets donkerder: twee dagen met dezelfde zwaarte krijgen
+        // dezelfde kleur, en dan zie je de overgang anders niet liggen.
+        const shade = (0.52 + 0.48 * lambert) * (a.seg % 2 ? 0.86 : 1);
+        const haze = Math.min(0.55, (quad.depth / view.far) * 0.6);
+
+        const rgb = colors[a.seg] || colors[0];
+        const wall = v3dCss(v3dMix({ r: rgb.r * shade, g: rgb.g * shade, b: rgb.b * shade }, fog, haze));
+
+        ctx.beginPath();
+        ctx.moveTo(top[i].x, top[i].y);
+        ctx.lineTo(top[i + 1].x, top[i + 1].y);
+        ctx.lineTo(base[i + 1].x, base[i + 1].y);
+        ctx.lineTo(base[i].x, base[i].y);
+        ctx.closePath();
+        ctx.fillStyle = wall;
+        ctx.fill();
+        ctx.strokeStyle = wall;      // naden tussen twee vlakken dichtstrijken
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        // De route zelf, als rand bovenop het lint
+        ctx.beginPath();
+        ctx.moveTo(top[i].x, top[i].y);
+        ctx.lineTo(top[i + 1].x, top[i + 1].y);
+        ctx.strokeStyle = v3dCss(v3dMix(v3dMix(rgb, white, 0.2), fog, haze * 0.6));
+        ctx.lineWidth = 3;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+        ctx.lineCap = 'butt';
+
+        // Streep op de dagovergang
+        if (b.seg !== a.seg) {
+            ctx.beginPath();
+            ctx.moveTo(base[i + 1].x, base[i + 1].y);
+            ctx.lineTo(top[i + 1].x, top[i + 1].y);
+            ctx.strokeStyle = v3dCss(v3dMix(v3dRgb(cssVar('--surface')), fog, 0.2));
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+        }
+    }
+
+    v3dDrawPins(ctx, view, exag, line, fog);
+    v3dDrawHover(ctx, top, base);
+    if (v3d.hover != null) v3dUpdateTip();   // het venstertje blijft aan zijn punt hangen
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.font = '11px system-ui, sans-serif';
+    ctx.fillStyle = cssVar('--text-muted');
+    ctx.fillText(`raster ${grid >= 1000 ? nf(grid / 1000, grid % 1000 ? 1 : 0) + ' km' : grid + ' m'}`, 16, 68);
+}
+
+function v3dDrawPins(ctx, view, exag, line, fog) {
+    const surface = cssVar('--surface');
+    const text = cssVar('--text');
+    const muted = cssVar('--text-muted');
+
+    const placed = v3d.pins
+        .map(pin => ({ pin, p: v3dProject(view, pin.x, pin.y, pin.e * exag) }))
+        .filter(item => item.p)
+        .sort((a, b) => b.p.depth - a.p.depth);
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    for (const item of placed) {
+        const pin = item.pin;
+        const p = item.p;
+        const radius = pin.small ? 7 : 11;
+        const stem = pin.small ? 9 : 17;
+        const cy = p.y - stem - radius;
+
+        ctx.beginPath();
+        ctx.moveTo(p.x, p.y);
+        ctx.lineTo(p.x, p.y - stem);
+        ctx.strokeStyle = muted;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(p.x, cy, radius, 0, Math.PI * 2);
+        ctx.fillStyle = surface;
+        ctx.fill();
+        ctx.strokeStyle = v3dCss(line);
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+
+        ctx.fillStyle = pin.small ? muted : text;
+        ctx.font = `${pin.small ? 8 : 12}px system-ui, "Segoe UI Emoji", sans-serif`;
+        ctx.fillText(pin.icon, p.x, cy + 0.5);
+
+        if (!pin.small) {
+            ctx.font = '11px system-ui, sans-serif';
+            const width = ctx.measureText(pin.label).width + 12;
+            const ly = cy - radius - 11;
+
+            ctx.beginPath();
+            if (ctx.roundRect) ctx.roundRect(p.x - width / 2, ly - 8, width, 16, 8);
+            else ctx.rect(p.x - width / 2, ly - 8, width, 16);
+            ctx.fillStyle = v3dCss(v3dMix(v3dRgb(surface), fog, 0.15));
+            ctx.fill();
+            ctx.strokeStyle = v3dCss(line);
+            ctx.lineWidth = 1;
+            ctx.stroke();
+
+            ctx.fillStyle = text;
+            ctx.fillText(pin.label, p.x, ly + 0.5);
+        }
+    }
+}
+
+function v3dDrawHover(ctx, top, base) {
+    const index = v3d.hover;
+    if (index == null || !top[index]) return;
+
+    const p = top[index];
+    const foot = base[index];
+    const accent = cssVar('--accent');
+
+    if (foot) {
+        ctx.save();
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = accent;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(foot.x, foot.y);
+        ctx.lineTo(p.x, p.y);
+        ctx.stroke();
+        ctx.restore();
+    }
+
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 5, 0, Math.PI * 2);
+    ctx.fillStyle = accent;
+    ctx.fill();
+    ctx.strokeStyle = cssVar('--surface');
+    ctx.lineWidth = 2;
+    ctx.stroke();
+}
+
+/* ---------- Aanwijzen ---------- */
+
+function v3dPick(x, y) {
+    let best = null;
+    let bestDistance = 26 * 26;
+
+    for (let i = 0; i < v3d.screen.length; i++) {
+        const p = v3d.screen[i];
+        if (!p) continue;
+        const dx = p.x - x, dy = p.y - y;
+        const d = dx * dx + dy * dy;
+        if (d < bestDistance) { bestDistance = d; best = i; }
+    }
+    return best;
+}
+
+function v3dUpdateTip() {
+    const tip = $('view3dTip');
+    const index = v3d.hover;
+    const point = index == null ? null : v3d.screen[index];
+
+    if (!point) { tip.hidden = true; return; }
+
+    const sample = v3d.samples[index];
+    const segment = v3d.segments[sample.seg];
+
+    tip.textContent = '';
+    const strong = document.createElement('strong');
+    strong.textContent = `${nf(sample.ele, 0)} m`;
+    const meta = document.createElement('span');
+    meta.className = 'tip-meta';
+    meta.textContent = ` · ${nf(sample.km)} km${segment ? ' · ' + segment.label : ''}`;
+
+    tip.append(strong, meta);
+    tip.style.left = `${point.x}px`;
+    tip.style.top = `${point.y}px`;
+    tip.hidden = false;
+}
+
+/* ---------- Bediening ---------- */
+
+function v3dZoom(factor) {
+    v3d.camera.dist = Math.min(v3d.span * 6, Math.max(v3d.span * 0.1, v3d.camera.dist * factor));
+}
+
+function v3dPan(dx, dy) {
+    const view = v3dView();
+    const scale = v3d.camera.dist / view.focal;
+    const fl = Math.hypot(view.f.x, view.f.y) || 1;
+    const forward = { x: view.f.x / fl, y: view.f.y / fl };
+    const lean = Math.max(0.25, Math.sin(v3d.camera.pitch));
+
+    v3d.camera.panX += (-view.right.x * dx + forward.x * dy / lean) * scale;
+    v3d.camera.panY += (-view.right.y * dx + forward.y * dy / lean) * scale;
+}
+
+function v3dPointerDown(e) {
+    try { v3d.canvas.setPointerCapture(e.pointerId); } catch (error) { /* niet elke browser wil dat */ }
+    v3d.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (v3d.pointers.size === 2) {
+        const two = Array.from(v3d.pointers.values());
+        v3d.pinch = Math.hypot(two[0].x - two[1].x, two[0].y - two[1].y);
+        v3d.drag = 'pinch';
+    } else {
+        // Links en rechts draaien allebei; schuiven met Shift of de middelste knop
+        v3d.drag = (e.button === 1 || e.shiftKey) ? 'pan' : 'orbit';
+    }
+
+    $('view3d').classList.add('dragging');
+    if (v3d.hover != null) { v3d.hover = null; v3dUpdateTip(); schedule3DRender(); }
+    e.preventDefault();
+}
+
+function v3dPointerMove(e) {
+    const previous = v3d.pointers.get(e.pointerId);
+
+    if (!previous) {
+        if (v3d.drag || e.pointerType === 'touch') return;
+        const rect = v3d.canvas.getBoundingClientRect();
+        const index = v3dPick(e.clientX - rect.left, e.clientY - rect.top);
+        if (index !== v3d.hover) { v3d.hover = index; v3dUpdateTip(); schedule3DRender(); }
+        return;
+    }
+
+    const dx = e.clientX - previous.x;
+    const dy = e.clientY - previous.y;
+    previous.x = e.clientX;
+    previous.y = e.clientY;
+
+    if (v3d.drag === 'pinch' && v3d.pointers.size === 2) {
+        const two = Array.from(v3d.pointers.values());
+        const distance = Math.hypot(two[0].x - two[1].x, two[0].y - two[1].y);
+        if (v3d.pinch > 0 && distance > 0) v3dZoom(v3d.pinch / distance);
+        v3d.pinch = distance;
+    } else if (v3d.drag === 'pan') {
+        v3dPan(dx, dy);
+    } else {
+        v3d.camera.az -= dx * 0.006;
+        v3d.camera.pitch = Math.min(1.45, Math.max(0.05, v3d.camera.pitch + dy * 0.005));
+    }
+
+    schedule3DRender();
+}
+
+function v3dPointerUp(e) {
+    v3d.pointers.delete(e.pointerId);
+    try {
+        if (v3d.canvas.hasPointerCapture(e.pointerId)) v3d.canvas.releasePointerCapture(e.pointerId);
+    } catch (error) { /* al losgelaten */ }
+
+    if (v3d.pointers.size === 1) { v3d.drag = 'orbit'; v3d.pinch = 0; }
+    else if (v3d.pointers.size === 0) {
+        v3d.drag = null;
+        $('view3d').classList.remove('dragging');
+    }
+}
+
+function v3dWheel(e) {
+    e.preventDefault();
+    const amount = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+    v3dZoom(Math.exp(amount * 0.0012));
+    schedule3DRender();
+}
+
+/* ---------- Venster openen en sluiten ---------- */
+
+function v3dBuildLegend() {
+    const host = $('view3dLegend');
+    host.textContent = '';
+
+    v3d.segments.forEach((segment, index) => {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'view3d-legend-row';
+        row.style.setProperty('--c', segment.color);
+        row.title = `Inzoomen op ${segment.label.toLowerCase()}`;
+
+        const swatch = document.createElement('span');
+        swatch.className = 'swatch';
+
+        const name = document.createElement('span');
+        name.className = 'name';
+        name.textContent = segment.label;
+
+        const meta = document.createElement('span');
+        meta.className = 'meta';
+        meta.textContent = `${nf(segment.km)} km · ${nf(segment.gain, 0)} hm`;
+
+        row.append(swatch, name, meta);
+        row.addEventListener('click', () => v3dFocusSegment(index));
+        host.appendChild(row);
+    });
+
+    host.hidden = v3d.segments.length === 0;
+}
+
+function v3dFocusSegment(index) {
+    v3dFitCamera(0.78, index);
+    schedule3DRender();
+}
+
+function v3dResize() {
+    if (!v3d.open || !v3d.canvas) return;
+
+    const rect = v3d.canvas.getBoundingClientRect();
+    v3d.dpr = Math.min(2, window.devicePixelRatio || 1);
+    v3d.width = Math.max(1, rect.width);
+    v3d.height = Math.max(1, rect.height);
+    v3d.canvas.width = Math.round(v3d.width * v3d.dpr);
+    v3d.canvas.height = Math.round(v3d.height * v3d.dpr);
+
+    render3D();
+}
+
+function open3DView() {
+    if (gpxData.length < 2) { toast('Open eerst een route.', 'warn'); return; }
+
+    v3d.canvas = $('view3dCanvas');
+    v3d.ctx = v3d.canvas.getContext('2d');
+    if (!v3d.ctx) { toast('Deze browser kan het 3D-venster niet tekenen.', 'error'); return; }
+
+    v3d.open = true;
+    $('view3d').hidden = false;
+
+    build3DScene(false);
+    v3dBuildLegend();
+
+    const total = v3d.samples.length ? v3d.samples[v3d.samples.length - 1].km : 0;
+    $('view3dSub').textContent = [trackName, `${nf(total)} km`].filter(Boolean).join(' · ');
+
+    v3dResize();
+    v3dFitCamera();
+    render3D();
+    $('view3dClose').focus();
+}
+
+function close3DView() {
+    if (!v3d.open) return;
+
+    v3d.open = false;
+    v3d.hover = null;
+    v3d.drag = null;
+    v3d.pointers.clear();
+
+    $('view3dTip').hidden = true;
+    $('view3d').hidden = true;
+    $('view3d').classList.remove('dragging');
+
+    const button = $('view3dBtn');
+    if (button && !button.disabled) button.focus();
+}
+
+function toggle3DView() {
+    if (v3d.open) close3DView();
+    else open3DView();
+}
+
+/** Na een wijziging in de dagen of de instellingen: scène opnieuw, camera blijft. */
+function refresh3DScene() {
+    if (!v3d.open) return;
+    if (gpxData.length < 2) { close3DView(); return; }
+
+    build3DScene(true);
+    v3dBuildLegend();
+    v3d.hover = null;
+    v3dUpdateTip();
+    schedule3DRender();
+}
+
+/* ============================================================
    Modals en menu
    ============================================================ */
 
@@ -2458,6 +3269,33 @@ function wireEvents() {
     $('offlineMapBtn').addEventListener('click', openOfflineMapModal);
     $('menuOffline').addEventListener('click', () => { closeMenu(); openOfflineMapModal(); });
 
+    /* 3D-weergave */
+    $('view3dBtn').addEventListener('click', open3DView);
+    $('menuView3d').addEventListener('click', () => { closeMenu(); open3DView(); });
+    $('view3dClose').addEventListener('click', close3DView);
+    $('view3dReset').addEventListener('click', () => { v3dResetCamera(); schedule3DRender(); });
+    $('view3dNorth').addEventListener('click', () => { v3d.camera.az = Math.PI; schedule3DRender(); });
+    $('view3dExag').addEventListener('input', (e) => {
+        v3d.exaggeration = Math.max(1, parseFloat(e.target.value) || 1);
+        v3dSyncExag();
+        schedule3DRender();
+    });
+
+    const canvas3d = $('view3dCanvas');
+    canvas3d.addEventListener('pointerdown', v3dPointerDown);
+    canvas3d.addEventListener('pointermove', v3dPointerMove);
+    canvas3d.addEventListener('pointerup', v3dPointerUp);
+    canvas3d.addEventListener('pointercancel', v3dPointerUp);
+    canvas3d.addEventListener('pointerleave', () => {
+        if (v3d.drag || v3d.hover == null) return;
+        v3d.hover = null;
+        v3dUpdateTip();
+        schedule3DRender();
+    });
+    canvas3d.addEventListener('wheel', v3dWheel, { passive: false });
+    canvas3d.addEventListener('contextmenu', (e) => e.preventDefault());   // rechts slepen draait
+    window.addEventListener('resize', v3dResize);
+
     /* Paneel */
     $('panelToggle').addEventListener('click', () => {
         setPanelCollapsed(!$('panel').classList.contains('collapsed'));
@@ -2532,6 +3370,7 @@ function wireEvents() {
         const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
 
         if (e.key === 'Escape') {
+            if (v3d.open) { close3DView(); return; }
             if (drawing.active) { cancelDrawing(); openModal('offlineMapModal'); return; }
             if (closeTopModal()) return;
             if (isAddingPoint) setAddMode(false);
@@ -2541,6 +3380,9 @@ function wireEvents() {
         const openDialog = document.querySelector('.modal.open');
         if (e.key === 'Tab' && openDialog) { trapFocus(e, openDialog); return; }
         if (typing || openDialog) return;
+
+        if (e.key === '3') { if (v3d.open || gpxData.length > 1) toggle3DView(); return; }
+        if (v3d.open) return;      // de andere sneltoetsen horen bij de kaart
 
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); return; }
         if (e.key.toLowerCase() === 'a' && gpxData.length) setAddMode(!isAddingPoint);

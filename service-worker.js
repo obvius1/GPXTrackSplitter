@@ -5,7 +5,7 @@
    naar de verkeerde plek wijzen.
    ============================================================ */
 
-const CACHE_NAME = 'gpx-splitter-v3';
+const CACHE_NAME = 'gpx-splitter-v4';
 
 const APP_SHELL = [
     './',

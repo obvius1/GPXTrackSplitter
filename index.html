@@ -74,6 +74,10 @@
             <span class="tool-icon" aria-hidden="true">&#10530;</span>
             <span class="tool-label">Route</span>
         </button>
+        <button id="view3dBtn" class="tool-btn" title="3D-weergave van het hoogteprofiel (3)" disabled>
+            <span class="tool-icon" aria-hidden="true">&#127956;</span>
+            <span class="tool-label">3D</span>
+        </button>
         <button id="offlineMapBtn" class="tool-btn" title="Offline kaart beheren">
             <span class="tool-icon" aria-hidden="true">&#128229;</span>
             <span class="tool-label">Offline</span>
@@ -143,7 +147,8 @@
             <button id="menuExportGpx" class="menu-button" disabled>&#11015; Dagetappes exporteren</button>
             <hr class="menu-sep">
             <button id="menuAutoSplit" class="menu-button" disabled>&#10022; Automatisch verdelen</button>
-            <button id="menuOffline" class="menu-button">&#128229; Offline kaart</button>
+                <button id="menuView3d" class="menu-button" disabled>&#127956; 3D-weergave</button>
+        <button id="menuOffline" class="menu-button">&#128229; Offline kaart</button>
             <button id="menuSettings" class="menu-button">&#9881; Instellingen</button>
             <hr class="menu-sep">
             <button id="menuClear" class="menu-button danger" disabled>&#128465; Alles wissen</button>
@@ -331,6 +336,38 @@
             <div class="export-choices" id="exportChoices"></div>
             <div class="modal-buttons">
                 <button id="closeExportBtn" class="btn btn-quiet">Sluiten</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ============ 3D-weergave ============ -->
+    <div id="view3d" class="view3d" role="dialog" aria-modal="true" aria-labelledby="view3dTitle" hidden>
+        <canvas id="view3dCanvas" class="view3d-canvas"></canvas>
+
+        <div id="view3dTip" class="view3d-tip" hidden></div>
+
+        <div class="view3d-top">
+            <div class="view3d-title">
+                <strong id="view3dTitle">3D-weergave</strong>
+                <span id="view3dSub"></span>
+            </div>
+            <button id="view3dClose" class="btn btn-icon" aria-label="3D-weergave sluiten" title="Sluiten (Esc)">&times;</button>
+        </div>
+
+        <div class="view3d-bottom">
+            <div class="view3d-card view3d-legend" id="view3dLegend"></div>
+
+            <div class="view3d-card view3d-controls">
+                <div class="view3d-slider-row">
+                    <label for="view3dExag">Hoogte</label>
+                    <input type="range" id="view3dExag" min="1" max="20" step="0.5" value="3">
+                    <output id="view3dExagOut" class="value-badge small">&times;3</output>
+                </div>
+                <div class="view3d-buttons">
+                    <button id="view3dReset" class="btn">Beginstand</button>
+                    <button id="view3dNorth" class="btn">Noorden boven</button>
+                </div>
+                <p class="view3d-hint">Slepen draait en kantelt &middot; scrollen zoomt &middot; <kbd>Shift</kbd> of de middelste knop verschuift</p>
             </div>
         </div>
     </div>
