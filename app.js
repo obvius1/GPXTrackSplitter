@@ -4,7 +4,7 @@
    etappe en bewaart kaarttegels offline.
    ============================================================ */
 
-const APP_VERSION = '3.1';
+const APP_VERSION = '3.2';
 
 /* ---------- Status ---------- */
 let map = null;
@@ -1395,10 +1395,11 @@ function onConnectionChange() {
    ============================================================ */
 
 const DB_NAME = 'gpx-offline-maps';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_TILES = 'tiles';
 const STORE_AREAS = 'areas';
 const STORE_SESSION = 'session';
+const STORE_TERRAIN = 'terrain';
 
 let db = null;
 
@@ -1415,6 +1416,7 @@ function initOfflineDB() {
             if (!database.objectStoreNames.contains(STORE_TILES)) database.createObjectStore(STORE_TILES, { keyPath: 'key' });
             if (!database.objectStoreNames.contains(STORE_AREAS)) database.createObjectStore(STORE_AREAS, { keyPath: 'id', autoIncrement: true });
             if (!database.objectStoreNames.contains(STORE_SESSION)) database.createObjectStore(STORE_SESSION, { keyPath: 'id' });
+            if (!database.objectStoreNames.contains(STORE_TERRAIN)) database.createObjectStore(STORE_TERRAIN, { keyPath: 'key' });
         };
     });
 }
@@ -2141,7 +2143,13 @@ function setProgress(done, failed, total) {
 
 /* ---------- Opgeslagen gebieden ---------- */
 
+let storageInfoRun = 0;
+
 async function loadStorageInfo() {
+    // Twee keer tegelijk binnenkomen kan: het venster openen en het tabblad
+    // kiezen roepen allebei. Zonder volgnummer vult de trage ronde de lijst
+    // die de snelle net heeft opgebouwd nog een tweede keer.
+    const run = ++storageInfoRun;
     const list = $('storageList');
     list.textContent = '';
 
@@ -2149,9 +2157,11 @@ async function loadStorageInfo() {
     try {
         areas = await getAllAreas();
     } catch (error) {
+        if (run !== storageInfoRun) return;
         list.textContent = 'De opslag kon niet gelezen worden.';
         return;
     }
+    if (run !== storageInfoRun) return;
 
     if (areas.length === 0) {
         const empty = document.createElement('p');
@@ -2216,10 +2226,60 @@ async function loadStorageInfo() {
         list.appendChild(item);
     });
 
+    /* De hoogtekaart voor de 3D-weergave staat los van de kaartgebieden */
+    if (db) {
+        try {
+            const count = await idbRequest(STORE_TERRAIN, 'readonly', store => store.count());
+            if (run !== storageInfoRun) return;
+            if (count > 0) {
+                const item = document.createElement('div');
+                item.className = 'storage-item';
+
+                const info = document.createElement('div');
+                info.className = 'storage-item-info';
+
+                const name = document.createElement('div');
+                name.className = 'storage-item-name';
+                name.textContent = 'Hoogtekaart voor de 3D-weergave';
+
+                const details = document.createElement('div');
+                details.className = 'storage-item-details';
+                details.textContent = `${count.toLocaleString('nl-BE')} tegels · ~${formatBytes(count * 128 / 1024)}`;
+
+                info.append(name, details);
+
+                const actions = document.createElement('div');
+                actions.className = 'btn-group';
+
+                const delBtn = document.createElement('button');
+                delBtn.className = 'btn btn-sm btn-danger-ghost';
+                delBtn.textContent = 'Verwijderen';
+                delBtn.addEventListener('click', async () => {
+                    if (!confirm('De bewaarde hoogtekaart verwijderen? De 3D-weergave haalt ze opnieuw op zodra je ze nodig hebt.')) return;
+                    try {
+                        const removed = await clearTerrainStore();
+                        await loadStorageInfo();
+                        toast(`Hoogtekaart verwijderd (${removed.toLocaleString('nl-BE')} tegels vrijgemaakt).`, 'success');
+                    } catch (error) {
+                        toast('Verwijderen mislukt: ' + (error.message || error), 'error');
+                    }
+                });
+                actions.appendChild(delBtn);
+
+                item.append(info, actions);
+                list.appendChild(item);
+            }
+        } catch (error) {
+            // Geen hoogtekaart in de opslag; dan valt er ook niets te tonen
+        }
+    }
+
     const quota = $('storageQuota');
+
     if (navigator.storage && navigator.storage.estimate) {
         try {
             const estimate = await navigator.storage.estimate();
+            if (run !== storageInfoRun) return;
             quota.textContent = `Opslag in gebruik: ${formatBytes(estimate.usage / 1048576)} van ${formatBytes(estimate.quota / 1048576)}`;
         } catch (e) {
             quota.textContent = '';
@@ -2257,6 +2317,9 @@ let v3d = {
     exaggeration: 3,
     camera: { az: 0.7, pitch: 0.42, dist: 1500, panX: 0, panY: 0 },
     offset: { x: 0, y: 0 },   // verschuiving in beeldpunten, voor het inkaderen
+    origin: null,             // {lat0, lon0, mPerLat, mPerLon} van het plaatselijke assenkruis
+    groundEle: 0,             // hoogte van de bodem, in meter boven zeeniveau
+    screenBase: null,         // voetpunten van de laatste tekening
     home: null,
     pointers: new Map(),
     drag: null,
@@ -2398,6 +2461,8 @@ function build3DScene(keepCamera = false) {
     v3d.samples = samples;
     v3d.segments = segments;
     v3d.pins = pins;
+    v3d.origin = { lat0, lon0, mPerLat, mPerLon };
+    v3d.groundEle = groundEle;
     v3d.extent = { x: width, y: height };
     v3d.span = Math.max(300, width, height);
     v3d.midE = (minEle + maxEle) / 2 - groundEle;
@@ -2583,7 +2648,6 @@ function render3D() {
     const fog = v3dRgb(cssVar('--bg'));
     const high = v3dRgb(cssVar('--surface-2'));
     const line = v3dRgb(cssVar('--border-strong'));
-    const white = { r: 255, g: 255, b: 255 };
 
     ctx.setTransform(v3d.dpr, 0, 0, v3d.dpr, 0, 0);
     ctx.lineJoin = 'round';
@@ -2595,11 +2659,39 @@ function render3D() {
     ctx.fillStyle = sky;
     ctx.fillRect(0, 0, w, h);
 
-    const samples = v3d.samples;
-    if (samples.length < 2) return;
+    if (v3d.samples.length < 2) return;
 
     const view = v3dView();
     const exag = v3d.exaggeration;
+    let note;
+
+    if (terrain.on && terrainValid()) {
+        v3dDrawTerrainScene(ctx, view, exag, fog);
+        v3d.screenBase = null;
+        note = `hoogtemodel · zoom ${terrain.zoom} · ${terrain.tiles} tegels`;
+    } else {
+        note = v3dDrawRibbon(ctx, view, exag, fog, line);
+    }
+
+    v3dDrawPins(ctx, view, exag, line, fog);
+    v3dDrawHover(ctx, v3d.screen, v3d.screenBase);
+    if (v3d.hover != null) v3dUpdateTip();   // het venstertje blijft aan zijn punt hangen
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.font = '11px system-ui, sans-serif';
+    ctx.fillStyle = cssVar('--text-muted');
+    ctx.fillText(note, 16, 68);
+}
+
+/**
+ * De route als een staand lint boven een vlakke bodem. Dit is de weergave
+ * zonder terrein: dan is er niets om de hoogte aan af te meten, dus zetten
+ * we er een raster onder.
+ */
+function v3dDrawRibbon(ctx, view, exag, fog, line) {
+    const samples = v3d.samples;
+    const white = { r: 255, g: 255, b: 255 };
 
     /* Bodemraster, zodat je ziet hoe ver alles uit elkaar ligt */
     const steps = [50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000];
@@ -2643,6 +2735,7 @@ function render3D() {
         base[i] = v3dProject(view, samples[i].x, samples[i].y, 0);
     }
     v3d.screen = top;
+    v3d.screenBase = base;
 
     const quads = [];
     for (let i = 0; i < samples.length - 1; i++) {
@@ -2706,15 +2799,7 @@ function render3D() {
         }
     }
 
-    v3dDrawPins(ctx, view, exag, line, fog);
-    v3dDrawHover(ctx, top, base);
-    if (v3d.hover != null) v3dUpdateTip();   // het venstertje blijft aan zijn punt hangen
-
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'alphabetic';
-    ctx.font = '11px system-ui, sans-serif';
-    ctx.fillStyle = cssVar('--text-muted');
-    ctx.fillText(`raster ${grid >= 1000 ? nf(grid / 1000, grid % 1000 ? 1 : 0) + ' km' : grid + ' m'}`, 16, 68);
+    return `raster ${grid >= 1000 ? nf(grid / 1000, grid % 1000 ? 1 : 0) + ' km' : grid + ' m'}`;
 }
 
 function v3dDrawPins(ctx, view, exag, line, fog) {
@@ -2781,7 +2866,7 @@ function v3dDrawHover(ctx, top, base) {
     if (index == null || !top[index]) return;
 
     const p = top[index];
-    const foot = base[index];
+    const foot = base ? base[index] : null;
     const accent = cssVar('--accent');
 
     if (foot) {
@@ -2996,6 +3081,9 @@ function open3DView() {
     const total = v3d.samples.length ? v3d.samples[v3d.samples.length - 1].km : 0;
     $('view3dSub').textContent = [trackName, `${nf(total)} km`].filter(Boolean).join(' · ');
 
+    v3dSyncTerrainButton();
+    v3dSetStatus('');
+
     v3dResize();
     v3dFitCamera();
     render3D();
@@ -3029,10 +3117,627 @@ function refresh3DScene() {
     if (gpxData.length < 2) { close3DView(); return; }
 
     build3DScene(true);
+    if (terrainValid()) terrainDrapeRoute();   // de steekproefpunten zijn verschoven
     v3dBuildLegend();
     v3d.hover = null;
     v3dUpdateTip();
     schedule3DRender();
+}
+
+/* ============================================================
+   Terreinkaart
+
+   De hoogtes van het landschap rond de route komen van de Terrain Tiles
+   van AWS Open Data, in terrarium-formaat: gewone PNG-tegels waarin de
+   hoogte in de kleur zit (R*256 + G + B/256 - 32768 meter). Geen sleutel
+   nodig, en de server geeft CORS vrij, dus we mogen de pixels uitlezen.
+
+   Opgehaalde tegels gaan ontcijferd en wel in IndexedDB. Een route die je
+   een keer in terrein hebt bekeken, blijft dus ook offline werken.
+   ============================================================ */
+
+const TERRAIN_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium';
+const TERRAIN_TILE_SIZE = 256;
+const TERRAIN_TILE_BUDGET = 30;     // zoveel tegels halen we hoogstens op
+const TERRAIN_MIN_ZOOM = 6;
+const TERRAIN_MAX_ZOOM = 13;
+const TERRAIN_GRID = 120;           // roosterpunten in de langste richting
+const TERRAIN_CREDIT = 'Hoogte: AWS Terrain Tiles (SRTM, EU-DEM)';
+
+let terrain = {
+    on: false,
+    busy: false,
+    ready: false,
+    source: null,          // de gpxData waarvoor dit rooster gemaakt is
+    cols: 0, rows: 0,
+    originX: 0, originY: 0, stepX: 1, stepY: 1,
+    height: null,          // Float32Array, meter boven zeeniveau (NaN = geen data)
+    routeZ: null,          // hoogte waarop de route over het terrein ligt
+    routeCells: null,      // per cel de routestukjes die erin liggen
+    minEle: 0, maxEle: 1,
+    zoom: 0,
+    tiles: 0,
+    px: null, py: null, pd: null, ok: null, cd: null,
+    cells: null, bucket: null, sorted: null,
+    lut: null, lutKey: ''
+};
+
+/* ---------- Tegels ophalen en ontcijferen ---------- */
+
+function terrainTileKey(z, x, y) {
+    return `${z}/${x}/${y}`;
+}
+
+/** Tegel uit de eigen opslag, of anders van het net; teruggegeven als meters. */
+async function terrainTile(z, x, y) {
+    const key = terrainTileKey(z, x, y);
+
+    if (db) {
+        try {
+            const stored = await idbRequest(STORE_TERRAIN, 'readonly', store => store.get(key));
+            if (stored && stored.heights) return new Int16Array(stored.heights);
+        } catch (error) {
+            // niets aan de hand: dan halen we hem gewoon op
+        }
+    }
+
+    const response = await fetch(`${TERRAIN_URL}/${z}/${x}/${y}.png`, { mode: 'cors' });
+    if (!response.ok) throw new Error(`tegel ${key}: ${response.status}`);
+
+    const heights = await terrainDecode(await response.blob());
+
+    if (db) {
+        try {
+            await idbRequest(STORE_TERRAIN, 'readwrite', store =>
+                store.put({ key, heights: heights.buffer, timestamp: Date.now() }));
+        } catch (error) {
+            console.warn('Terreintegel niet bewaard:', error);
+        }
+    }
+    return heights;
+}
+
+/** PNG naar hoogtes in hele meters. */
+async function terrainDecode(blob) {
+    const bitmap = await createImageBitmap(blob);
+    const canvas = document.createElement('canvas');
+    canvas.width = TERRAIN_TILE_SIZE;
+    canvas.height = TERRAIN_TILE_SIZE;
+
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(bitmap, 0, 0, TERRAIN_TILE_SIZE, TERRAIN_TILE_SIZE);
+    if (bitmap.close) bitmap.close();
+
+    const pixels = ctx.getImageData(0, 0, TERRAIN_TILE_SIZE, TERRAIN_TILE_SIZE).data;
+    const heights = new Int16Array(TERRAIN_TILE_SIZE * TERRAIN_TILE_SIZE);
+
+    for (let i = 0, p = 0; i < heights.length; i++, p += 4) {
+        heights[i] = Math.round(pixels[p] * 256 + pixels[p + 1] + pixels[p + 2] / 256 - 32768);
+    }
+    return heights;
+}
+
+/* ---------- Het rooster opbouwen ---------- */
+
+/** Zoomniveau dat genoeg detail geeft zonder onnodig veel tegels. */
+function terrainZoomFor(lat, spacing, west, south, east, north) {
+    const metersPerTile = 40075017 * Math.cos(lat * Math.PI / 180) / TERRAIN_TILE_SIZE;
+    let zoom = Math.round(Math.log2((metersPerTile * 1.5) / Math.max(1, spacing)));
+    zoom = Math.min(TERRAIN_MAX_ZOOM, Math.max(TERRAIN_MIN_ZOOM, zoom));
+
+    while (zoom > TERRAIN_MIN_ZOOM) {
+        const a = latLngToTile(north, west, zoom);
+        const b = latLngToTile(south, east, zoom);
+        if ((b.x - a.x + 1) * (b.y - a.y + 1) <= TERRAIN_TILE_BUDGET) break;
+        zoom--;
+    }
+    return zoom;
+}
+
+async function buildTerrain(onProgress) {
+    const origin = v3d.origin;
+    if (!origin || v3d.samples.length < 2) throw new Error('Er is nog geen route.');
+
+    // Het gebied: de route plus een rand, zodat de bergen ernaast meekomen
+    const margin = Math.max(1500, v3d.span * 0.14);
+    const halfX = v3d.extent.x / 2 + margin;
+    const halfY = v3d.extent.y / 2 + margin;
+
+    const cols = Math.max(16, Math.round(TERRAIN_GRID * Math.min(1, halfX / Math.max(halfX, halfY))));
+    const rows = Math.max(16, Math.round(TERRAIN_GRID * Math.min(1, halfY / Math.max(halfX, halfY))));
+    const stepX = (halfX * 2) / (cols - 1);
+    const stepY = (halfY * 2) / (rows - 1);
+
+    const west = origin.lon0 - halfX / origin.mPerLon;
+    const east = origin.lon0 + halfX / origin.mPerLon;
+    const south = origin.lat0 - halfY / origin.mPerLat;
+    const north = origin.lat0 + halfY / origin.mPerLat;
+
+    const zoom = terrainZoomFor(origin.lat0, Math.min(stepX, stepY), west, south, east, north);
+    const topLeft = latLngToTile(north, west, zoom);
+    const bottomRight = latLngToTile(south, east, zoom);
+
+    const wanted = [];
+    for (let x = topLeft.x; x <= bottomRight.x; x++) {
+        for (let y = topLeft.y; y <= bottomRight.y; y++) wanted.push({ x, y });
+    }
+
+    const loaded = new Map();
+    let done = 0;
+    let failed = 0;
+
+    await runPool(wanted, 4, async (tile) => {
+        try {
+            loaded.set(`${tile.x},${tile.y}`, await terrainTile(zoom, tile.x, tile.y));
+        } catch (error) {
+            failed++;
+        }
+        done++;
+        if (onProgress) onProgress(done, wanted.length);
+    });
+
+    if (loaded.size === 0) throw new Error('Geen enkele hoogtetegel kon opgehaald worden.');
+
+    /* Hoogte op een plek, met bilineaire overgang tussen de pixels */
+    const world = Math.pow(2, zoom) * TERRAIN_TILE_SIZE;
+
+    const pixelHeight = (gx, gy) => {
+        const tx = Math.floor(gx / TERRAIN_TILE_SIZE);
+        const ty = Math.floor(gy / TERRAIN_TILE_SIZE);
+        const tile = loaded.get(`${tx},${ty}`);
+        if (!tile) return NaN;
+        const ix = Math.min(TERRAIN_TILE_SIZE - 1, Math.max(0, gx - tx * TERRAIN_TILE_SIZE));
+        const iy = Math.min(TERRAIN_TILE_SIZE - 1, Math.max(0, gy - ty * TERRAIN_TILE_SIZE));
+        return tile[iy * TERRAIN_TILE_SIZE + ix];
+    };
+
+    const sample = (lon, lat) => {
+        const latRad = Math.max(-85.0511, Math.min(85.0511, lat)) * Math.PI / 180;
+        const gx = ((lon + 180) / 360) * world;
+        const gy = (1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2 * world;
+
+        const x0 = Math.floor(gx), y0 = Math.floor(gy);
+        const fx = gx - x0, fy = gy - y0;
+
+        const h00 = pixelHeight(x0, y0);
+        const h10 = pixelHeight(x0 + 1, y0);
+        const h01 = pixelHeight(x0, y0 + 1);
+        const h11 = pixelHeight(x0 + 1, y0 + 1);
+        if (!isFinite(h00)) return NaN;
+        if (!isFinite(h10) || !isFinite(h01) || !isFinite(h11)) return h00;
+
+        return (h00 * (1 - fx) + h10 * fx) * (1 - fy) + (h01 * (1 - fx) + h11 * fx) * fy;
+    };
+
+    const height = new Float32Array(cols * rows);
+    let minEle = Infinity, maxEle = -Infinity;
+
+    for (let j = 0; j < rows; j++) {
+        const y = -halfY + j * stepY;
+        const lat = origin.lat0 + y / origin.mPerLat;
+        for (let i = 0; i < cols; i++) {
+            const x = -halfX + i * stepX;
+            const h = sample(origin.lon0 + x / origin.mPerLon, lat);
+            height[j * cols + i] = h;
+            if (isFinite(h)) {
+                if (h < minEle) minEle = h;
+                if (h > maxEle) maxEle = h;
+            }
+        }
+    }
+
+    if (!isFinite(minEle)) throw new Error('De hoogtetegels bevatten geen bruikbare data.');
+
+    terrain.cols = cols;
+    terrain.rows = rows;
+    terrain.originX = -halfX;
+    terrain.originY = -halfY;
+    terrain.stepX = stepX;
+    terrain.stepY = stepY;
+    terrain.height = height;
+    terrain.minEle = minEle;
+    terrain.maxEle = Math.max(maxEle, minEle + 1);
+    terrain.zoom = zoom;
+    terrain.tiles = loaded.size;
+    terrain.source = gpxData;
+    terrain.px = terrain.py = terrain.pd = terrain.ok = terrain.cd = null;
+    terrain.cells = terrain.bucket = terrain.sorted = null;
+
+    terrainDrapeRoute();
+    terrain.ready = true;
+
+    return { tiles: loaded.size, failed, zoom };
+}
+
+/** Hoogte van het terrein op een plek in het rooster. */
+function terrainAt(x, y) {
+    const t = terrain;
+    const fx = (x - t.originX) / t.stepX;
+    const fy = (y - t.originY) / t.stepY;
+    const i = Math.floor(fx), j = Math.floor(fy);
+    if (i < 0 || j < 0 || i >= t.cols - 1 || j >= t.rows - 1) return NaN;
+
+    const dx = fx - i, dy = fy - j;
+    const a = t.height[j * t.cols + i];
+    const b = t.height[j * t.cols + i + 1];
+    const c = t.height[(j + 1) * t.cols + i];
+    const d = t.height[(j + 1) * t.cols + i + 1];
+    if (!isFinite(a) || !isFinite(b) || !isFinite(c) || !isFinite(d)) return NaN;
+
+    return (a * (1 - dx) + b * dx) * (1 - dy) + (c * (1 - dx) + d * dx) * dy;
+}
+
+/**
+ * De route over het terrein leggen. Het hoogtemodel en de hoogtes in het
+ * GPX-bestand lopen makkelijk tientallen meters uiteen; we nemen de hoogste
+ * van de twee en tillen de lijn nog een eindje op, zodat ze nooit in een
+ * helling verdwijnt. De cijfers in het leesvenstertje blijven die van je GPX.
+ */
+function terrainDrapeRoute() {
+    const samples = v3d.samples;
+    const lift = Math.max(10, (terrain.maxEle - terrain.minEle) * 0.006);
+
+    terrain.routeZ = new Float32Array(samples.length);
+    for (let i = 0; i < samples.length; i++) {
+        const ground = terrainAt(samples[i].x, samples[i].y);
+        terrain.routeZ[i] = Math.max(samples[i].ele, isFinite(ground) ? ground : -Infinity) + lift;
+    }
+
+    // Elk routestukje bij de cel waar het middelpunt in valt: zo tekenen we
+    // het mee op het juiste moment, en klopt wat voor en achter een berg ligt.
+    const cells = new Map();
+    for (let i = 0; i < samples.length - 1; i++) {
+        if (samples[i + 1].brk) continue;
+        const mx = (samples[i].x + samples[i + 1].x) / 2;
+        const my = (samples[i].y + samples[i + 1].y) / 2;
+        const ci = Math.floor((mx - terrain.originX) / terrain.stepX);
+        const cj = Math.floor((my - terrain.originY) / terrain.stepY);
+        if (ci < 0 || cj < 0 || ci >= terrain.cols - 1 || cj >= terrain.rows - 1) continue;
+
+        const key = cj * terrain.cols + ci;
+        const list = cells.get(key);
+        if (list) list.push(i); else cells.set(key, [i]);
+    }
+    terrain.routeCells = cells;
+}
+
+/* ---------- Kleuren van het landschap ---------- */
+
+const TERRAIN_RAMP_LIGHT = [
+    { at: 0.00, c: { r: 104, g: 134, b: 97 } },
+    { at: 0.22, c: { r: 140, g: 156, b: 100 } },
+    { at: 0.45, c: { r: 181, g: 164, b: 118 } },
+    { at: 0.66, c: { r: 162, g: 134, b: 108 } },
+    { at: 0.84, c: { r: 150, g: 146, b: 144 } },
+    { at: 1.00, c: { r: 235, g: 236, b: 238 } }
+];
+
+const TERRAIN_RAMP_DARK = [
+    { at: 0.00, c: { r: 38, g: 56, b: 48 } },
+    { at: 0.22, c: { r: 56, g: 68, b: 48 } },
+    { at: 0.45, c: { r: 84, g: 74, b: 55 } },
+    { at: 0.66, c: { r: 92, g: 74, b: 62 } },
+    { at: 0.84, c: { r: 98, g: 98, b: 100 } },
+    { at: 1.00, c: { r: 168, g: 172, b: 178 } }
+];
+
+function terrainColor(t, ramp) {
+    const value = Math.min(1, Math.max(0, t));
+    for (let i = 1; i < ramp.length; i++) {
+        if (value <= ramp[i].at) {
+            const span = ramp[i].at - ramp[i - 1].at || 1;
+            return v3dMix(ramp[i - 1].c, ramp[i].c, (value - ramp[i - 1].at) / span);
+        }
+    }
+    return ramp[ramp.length - 1].c;
+}
+
+/* ---------- Tekenen ---------- */
+
+/* Een cel tekenen kost weinig; er een kleurstring voor bouwen kost meer. We
+   leggen de kleuren daarom in een tabel, op hoogte, schaduw en nevel. */
+const TERRAIN_LUT_H = 48;
+const TERRAIN_LUT_S = 24;
+const TERRAIN_LUT_F = 8;
+
+function terrainPalette(ramp, fog) {
+    const key = `${ramp === TERRAIN_RAMP_DARK ? 'd' : 'l'}|${Math.round(fog.r)},${Math.round(fog.g)},${Math.round(fog.b)}`;
+    if (terrain.lutKey !== key) {
+        terrain.lutKey = key;
+        terrain.lut = new Array(TERRAIN_LUT_H * TERRAIN_LUT_S * TERRAIN_LUT_F);
+    }
+    return terrain.lut;
+}
+
+/**
+ * Het landschap en de route in één gang: de cellen gaan van ver naar
+ * dichtbij over het doek, en elk routestukje komt mee met de cel waar het
+ * in ligt. Daardoor verdwijnt de route netjes achter een bergrug in plaats
+ * van er dwars doorheen te lopen - zonder dieptebuffer.
+ */
+function v3dDrawTerrainScene(ctx, view, exag, fog) {
+    const t = terrain;
+    const cols = t.cols, rows = t.rows;
+    const count = cols * rows;
+    const stride = v3d.drag ? 2 : 1;        // tijdens het slepen grover, dus vlotter
+
+    if (!t.px || t.px.length !== count) {
+        t.px = new Float32Array(count);
+        t.py = new Float32Array(count);
+        t.pd = new Float32Array(count);
+        t.ok = new Uint8Array(count);
+        t.cd = new Float32Array(count);
+        t.cells = new Int32Array(count);
+        t.bucket = new Int32Array(count);
+        t.sorted = new Int32Array(count);
+    }
+
+    const dark = v3dRgb(cssVar('--text')).r > 128;
+    const ramp = dark ? TERRAIN_RAMP_DARK : TERRAIN_RAMP_LIGHT;
+    const lut = terrainPalette(ramp, fog);
+    const range = t.maxEle - t.minEle;
+    const ground = v3d.groundEle;
+    const px = t.px, py = t.py, pd = t.pd, ok = t.ok, cd = t.cd, height = t.height;
+
+    /* 1. Roosterpunten projecteren */
+    for (let j = 0; j < rows; j += stride) {
+        const rowBase = j * cols;
+        const wy = t.originY + j * t.stepY;
+        for (let i = 0; i < cols; i += stride) {
+            const k = rowBase + i;
+            const h = height[k];
+            if (!isFinite(h)) { ok[k] = 0; continue; }
+
+            const p = v3dProject(view, t.originX + i * t.stepX, wy, (h - ground) * exag);
+            if (!p) { ok[k] = 0; continue; }
+
+            px[k] = p.x; py[k] = p.y; pd[k] = p.depth; ok[k] = 1;
+        }
+    }
+
+    /* 2. Zichtbare cellen verzamelen, met hun diepte */
+    const w = v3d.width, h2 = v3d.height;
+    const cells = t.cells;
+    let found = 0, minD = Infinity, maxD = -Infinity;
+    const step = stride * cols;
+
+    for (let j = 0; j + stride < rows; j += stride) {
+        for (let i = 0; i + stride < cols; i += stride) {
+            const a = j * cols + i;
+            const b = a + stride;
+            const c = a + step + stride;
+            const d = a + step;
+            if (!ok[a] || !ok[b] || !ok[c] || !ok[d]) continue;
+
+            const xa = px[a], xb = px[b], xc = px[c], xd = px[d];
+            if (xa > w && xb > w && xc > w && xd > w) continue;
+            if (xa < 0 && xb < 0 && xc < 0 && xd < 0) continue;
+
+            const ya = py[a], yb = py[b], yc = py[c], yd = py[d];
+            if (ya > h2 && yb > h2 && yc > h2 && yd > h2) continue;
+            if (ya < 0 && yb < 0 && yc < 0 && yd < 0) continue;
+
+            const depth = (pd[a] + pd[c]) * 0.5;
+            cd[a] = depth;
+            if (depth < minD) minD = depth;
+            if (depth > maxD) maxD = depth;
+            cells[found++] = a;
+        }
+    }
+    if (found === 0) return;
+
+    /* 3. Op diepte zetten met emmertjes: een vergelijker kost hier meer dan
+          het tekenen zelf, en binnen een emmer maakt de volgorde niet uit. */
+    const BUCKETS = 512;
+    const scale = maxD > minD ? (BUCKETS - 1) / (maxD - minD) : 0;
+    const counts = new Int32Array(BUCKETS);
+    const bucket = t.bucket;
+
+    for (let n = 0; n < found; n++) {
+        const bi = ((cd[cells[n]] - minD) * scale) | 0;
+        bucket[n] = bi;
+        counts[bi]++;
+    }
+
+    const offsets = new Int32Array(BUCKETS);
+    let running = 0;
+    for (let bi = BUCKETS - 1; bi >= 0; bi--) {     // verste emmer eerst
+        offsets[bi] = running;
+        running += counts[bi];
+    }
+
+    const sorted = t.sorted;
+    for (let n = 0; n < found; n++) sorted[offsets[bucket[n]]++] = cells[n];
+
+    /* 4. De route alvast projecteren, op haar gedrapeerde hoogte */
+    const samples = v3d.samples;
+    const draped = new Array(samples.length);
+    for (let i = 0; i < samples.length; i++) {
+        draped[i] = v3dProject(view, samples[i].x, samples[i].y, (t.routeZ[i] - ground) * exag);
+    }
+    v3d.screen = draped;
+
+    const routeCss = v3d.segments.map(s => v3dCss(v3dRgb(s.color)));
+    const casingCss = v3dCss(v3dMix(v3dRgb(cssVar(dark ? '--surface' : '--text')), fog, 0.45));
+    const far = view.far;
+    const hasRoute = t.routeCells && t.routeCells.size > 0;
+
+    /* 5. Cellen tekenen, met de route erin */
+    for (let n = 0; n < found; n++) {
+        const a = sorted[n];
+        const i = a % cols;
+        const j = (a - i) / cols;
+        const b = a + stride;
+        const c = a + step + stride;
+        const d = a + step;
+
+        const hm = (height[a] + height[c]) * 0.5;
+
+        // Schaduw uit de helling van de cel, met de overdrijving mee
+        const sx = t.stepX * stride, sy = t.stepY * stride;
+        let nx = -(height[b] - height[a]) * exag * sy;
+        let ny = -(height[d] - height[a]) * exag * sx;
+        let nz = sx * sy;
+        const nl = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1;
+
+        const lambert = Math.max(0,
+            (nx * V3D_LIGHT.x * 0.72 + ny * V3D_LIGHT.y * 0.72 + nz * 0.7) / nl);
+
+        let hb = ((hm - t.minEle) / range * (TERRAIN_LUT_H - 1)) | 0;
+        if (hb < 0) hb = 0; else if (hb > TERRAIN_LUT_H - 1) hb = TERRAIN_LUT_H - 1;
+
+        let sb = (lambert * (TERRAIN_LUT_S - 1)) | 0;
+        if (sb < 0) sb = 0; else if (sb > TERRAIN_LUT_S - 1) sb = TERRAIN_LUT_S - 1;
+
+        let fb = (cd[a] / far * 0.55 / 0.6 * (TERRAIN_LUT_F - 1)) | 0;
+        if (fb < 0) fb = 0; else if (fb > TERRAIN_LUT_F - 1) fb = TERRAIN_LUT_F - 1;
+
+        const index = (hb * TERRAIN_LUT_S + sb) * TERRAIN_LUT_F + fb;
+        let fill = lut[index];
+        if (fill === undefined) {
+            const base = terrainColor(hb / (TERRAIN_LUT_H - 1), ramp);
+            const shade = 0.42 + 0.72 * (sb / (TERRAIN_LUT_S - 1));
+            const haze = (fb / (TERRAIN_LUT_F - 1)) * 0.6;
+            fill = v3dCss(v3dMix(
+                { r: base.r * shade, g: base.g * shade, b: base.b * shade }, fog, haze));
+            lut[index] = fill;
+        }
+
+        // Een halve beeldpunt uitzetten: anders blijft er een haarlijn tussen
+        // twee cellen staan, en dat geeft een raster over het hele landschap.
+        const xa = px[a], xb = px[b], xc = px[c], xd = px[d];
+        const ya = py[a], yb = py[b], yc = py[c], yd = py[d];
+        const mx = (xa + xb + xc + xd) * 0.25;
+        const my = (ya + yb + yc + yd) * 0.25;
+        const size = Math.max(Math.abs(xa - xc), Math.abs(ya - yc)) || 1;
+        const k = 1 + 1.6 / size;
+
+        ctx.beginPath();
+        ctx.moveTo(mx + (xa - mx) * k, my + (ya - my) * k);
+        ctx.lineTo(mx + (xb - mx) * k, my + (yb - my) * k);
+        ctx.lineTo(mx + (xc - mx) * k, my + (yc - my) * k);
+        ctx.lineTo(mx + (xd - mx) * k, my + (yd - my) * k);
+        ctx.closePath();
+        ctx.fillStyle = fill;
+        ctx.fill();
+
+        if (!hasRoute) continue;
+
+        /* De routestukjes die in deze cel liggen */
+        for (let dj = 0; dj < stride; dj++) {
+            for (let di = 0; di < stride; di++) {
+                const list = t.routeCells.get((j + dj) * cols + i + di);
+                if (!list) continue;
+
+                for (let m = 0; m < list.length; m++) {
+                    const at = list[m];
+                    const p = draped[at], q = draped[at + 1];
+                    if (!p || !q) continue;
+
+                    ctx.beginPath();
+                    ctx.moveTo(p.x, p.y);
+                    ctx.lineTo(q.x, q.y);
+
+                    // De omlijning krijgt rechte uiteinden en de lijn zelf
+                    // ronde: anders veegt het volgende stukje het ronde
+                    // uiteinde van het vorige weg en wordt de route gestippeld.
+                    ctx.lineCap = 'butt';
+                    ctx.strokeStyle = casingCss;
+                    ctx.lineWidth = 6;
+                    ctx.stroke();
+
+                    ctx.lineCap = 'round';
+                    ctx.strokeStyle = routeCss[samples[at].seg] || routeCss[0];
+                    ctx.lineWidth = 3.4;
+                    ctx.stroke();
+                }
+            }
+        }
+    }
+
+    ctx.lineCap = 'butt';
+}
+
+/* ---------- Aan- en uitzetten ---------- */
+
+function terrainValid() {
+    return terrain.ready && terrain.source === gpxData;
+}
+
+function v3dSetStatus(text) {
+    const status = $('view3dStatus');
+    if (status) status.textContent = text || (terrain.on && terrainValid() ? TERRAIN_CREDIT : '');
+}
+
+function v3dSyncTerrainButton() {
+    const button = $('view3dTerrain');
+    if (!button) return;
+    button.setAttribute('aria-pressed', String(terrain.on && terrainValid()));
+    button.disabled = terrain.busy;
+}
+
+async function toggleTerrain() {
+    if (terrain.busy) return;
+
+    if (terrain.on) {
+        terrain.on = false;
+        v3dSyncTerrainButton();
+        v3dSetStatus('');
+        schedule3DRender();
+        return;
+    }
+
+    if (terrainValid()) {
+        terrain.on = true;
+        v3dSyncTerrainButton();
+        v3dSetStatus('');
+        schedule3DRender();
+        return;
+    }
+
+    terrain.busy = true;
+    v3dSyncTerrainButton();
+    v3dSetStatus('Hoogtekaart ophalen…');
+
+    try {
+        const result = await buildTerrain((done, total) => {
+            v3dSetStatus(`Hoogtekaart ophalen… ${done}/${total}`);
+        });
+
+        terrain.on = true;
+        v3dSetStatus('');
+        schedule3DRender();
+
+        if (result.failed) {
+            toast(`${result.failed} van de ${result.failed + result.tiles} hoogtetegels ontbreken; daar blijft het terrein leeg.`, 'warn');
+        }
+    } catch (error) {
+        terrain.on = false;
+        v3dSetStatus('');
+        const offline = !navigator.onLine;
+        toast(offline
+            ? 'Geen verbinding, en deze streek staat nog niet in je opslag.'
+            : 'De hoogtekaart kon niet opgehaald worden: ' + (error.message || error), 'error');
+    } finally {
+        terrain.busy = false;
+        v3dSyncTerrainButton();
+    }
+}
+
+/** Alle bewaarde terreintegels wissen. */
+async function clearTerrainStore() {
+    if (!db) return 0;
+    const count = await idbRequest(STORE_TERRAIN, 'readonly', store => store.count());
+    await idbRequest(STORE_TERRAIN, 'readwrite', store => store.clear());
+
+    terrain.ready = false;
+    terrain.on = false;
+    terrain.source = null;
+    v3dSyncTerrainButton();
+    v3dSetStatus('');
+    if (v3d.open) schedule3DRender();
+
+    return count || 0;
 }
 
 /* ============================================================
@@ -3275,6 +3980,7 @@ function wireEvents() {
     $('view3dClose').addEventListener('click', close3DView);
     $('view3dReset').addEventListener('click', () => { v3dResetCamera(); schedule3DRender(); });
     $('view3dNorth').addEventListener('click', () => { v3d.camera.az = Math.PI; schedule3DRender(); });
+    $('view3dTerrain').addEventListener('click', toggleTerrain);
     $('view3dExag').addEventListener('input', (e) => {
         v3d.exaggeration = Math.max(1, parseFloat(e.target.value) || 1);
         v3dSyncExag();

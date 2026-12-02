@@ -1091,6 +1091,19 @@ input[type="range"] {
     line-height: 1.4;
 }
 
+.view3d-status {
+    font-size: 11px;
+    color: var(--text-muted);
+    line-height: 1.4;
+}
+.view3d-status:empty { display: none; }
+
+.view3d-buttons .btn[aria-pressed="true"] {
+    color: var(--accent-text);
+    background: var(--accent);
+    border-color: transparent;
+}
+
 /* Leesvenstertje bij het punt onder de muis */
 .view3d-tip {
     position: absolute;
@@ -1129,4 +1142,5 @@ input[type="range"] {
     .view3d-card { max-width: none; }
     .view3d-legend { max-height: 26vh; }
     .view3d-hint { display: none; }
+    .view3d-buttons .btn { padding: 0 8px; }
 }

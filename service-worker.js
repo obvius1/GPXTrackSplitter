@@ -5,7 +5,7 @@
    naar de verkeerde plek wijzen.
    ============================================================ */
 
-const CACHE_NAME = 'gpx-splitter-v4';
+const CACHE_NAME = 'gpx-splitter-v5';
 
 const APP_SHELL = [
     './',
@@ -51,14 +51,19 @@ function isTileRequest(url) {
     return url.hostname.endsWith('tile.openstreetmap.org');
 }
 
+// Hoogtetegels voor de 3D-weergave; die bewaart de app zelf, ontcijferd
+function isTerrainRequest(url) {
+    return url.hostname.endsWith('amazonaws.com') && url.pathname.includes('/terrarium/');
+}
+
 self.addEventListener('fetch', event => {
     const request = event.request;
     if (request.method !== 'GET') return;
 
     const url = new URL(request.url);
 
-    // Kaarttegels regelt de app zelf via IndexedDB; hier niets doen.
-    if (isTileRequest(url)) return;
+    // Kaart- en hoogtetegels regelt de app zelf via IndexedDB; hier niets doen.
+    if (isTileRequest(url) || isTerrainRequest(url)) return;
 
     // Pagina openen: eerst het netwerk (zo zie je updates), anders de cache.
     if (request.mode === 'navigate') {
