@@ -4,7 +4,7 @@
    etappe en bewaart kaarttegels offline.
    ============================================================ */
 
-const APP_VERSION = '3.0';
+const APP_VERSION = '3.3';
 
 /* ---------- Status ---------- */
 let map = null;
@@ -328,11 +328,22 @@ function smoothedPerRun(points) {
     return out;
 }
 
-/** Hoogtemeters met voortschrijdend gemiddelde en drempel tegen GPS-ruis. */
-function calculateElevation(points) {
-    if (points.length < 2) return { gain: 0, loss: 0 };
+// De afgevlakte hoogtes van de hele route, eenmaal berekend. De sleutel is de
+// array zelf: bij een nieuwe route wijst gpxData naar een nieuwe array, en dan
+// vervalt deze vanzelf.
+let smoothCache = { source: null, values: [] };
 
-    const smoothed = smoothElevations(points);
+function trackSmoothed() {
+    if (smoothCache.source !== gpxData) {
+        smoothCache = { source: gpxData, values: smoothedPerRun(gpxData) };
+    }
+    return smoothCache.values;
+}
+
+/** Hoogtemeters uit afgevlakte hoogtes, met een drempel tegen GPS-ruis. */
+function calculateElevation(smoothed) {
+    if (smoothed.length < 2) return { gain: 0, loss: 0 };
+
     const threshold = ELEVATION_THRESHOLD;
     let gain = 0, loss = 0, cumulative = 0;
 
@@ -358,15 +369,28 @@ function splitRuns(points) {
     return runs;
 }
 
-function calculateSegmentStats(points) {
+/**
+ * baseIndex is de plaats van points[0] in gpxData. Daarmee knippen we het stuk
+ * uit de afvlakking van de hele route, in plaats van per dag opnieuw te
+ * beginnen: dat laatste kostte op elke dagovergang hoogtemeters, waardoor de
+ * dagen samen minder gaven dan dezelfde route in een keer.
+ */
+function calculateSegmentStats(points, baseIndex = 0) {
     let distance = 0, gain = 0, loss = 0;
+
+    const whole = trackSmoothed();
+    const fits = baseIndex >= 0 && baseIndex + points.length <= whole.length;
+    let offset = baseIndex;
 
     // Per aaneengesloten stuk rekenen: de sprong tussen twee stukken is niet gewandeld
     for (const run of splitRuns(points)) {
         for (let i = 1; i < run.length; i++) distance += calculateDistance(run[i - 1], run[i]);
-        const elevation = calculateElevation(run);
+
+        const smoothed = fits ? whole.slice(offset, offset + run.length) : smoothElevations(run);
+        const elevation = calculateElevation(smoothed);
         gain += elevation.gain;
         loss += elevation.loss;
+        offset += run.length;
     }
 
     const equivalentKm = (distance + gain / 80 + loss / 150) * getBackpackMultiplier();
@@ -427,7 +451,7 @@ function getSegments() {
 
 /** Opgetelde zwaarte (equivalente km) tot aan elk punt van de route. */
 function effortProfile() {
-    const smoothed = smoothedPerRun(gpxData);
+    const smoothed = trackSmoothed();
     const profile = new Array(gpxData.length).fill(0);
     let accumulator = 0;
     let total = 0;
@@ -752,6 +776,7 @@ function renderTrackList() {
         list.appendChild(buildEmptyState());
         $('panelCount').textContent = '0';
         updateRouteSummary();
+        refresh3DScene();
         return;
     }
 
@@ -765,7 +790,7 @@ function renderTrackList() {
 
     segments.forEach((segment, index) => {
         const points = gpxData.slice(segment.start, segment.end + 1);
-        const stats = calculateSegmentStats(points);
+        const stats = calculateSegmentStats(points, segment.start);
         const difficulty = getDifficulty(stats.equivalentKm);
         const color = cssVar(difficulty.varName);
 
@@ -910,6 +935,7 @@ function renderTrackList() {
     }
 
     updateRouteSummary(totals, segments.length);
+    refresh3DScene();
 }
 
 function buildEmptyState() {
@@ -953,7 +979,8 @@ function updateRouteSummary(totals, dayCount) {
 function updateControls() {
     const hasRoute = gpxData.length > 0;
     ['addPointBtn', 'fitRouteBtn', 'clearBtn', 'saveProjectBtn', 'exportGpxBtn', 'autoSplitBtn',
-     'menuSaveProject', 'menuExportGpx', 'menuAutoSplit', 'menuClear', 'routeBufferBtn'].forEach(id => {
+     'menuSaveProject', 'menuExportGpx', 'menuAutoSplit', 'menuClear', 'routeBufferBtn',
+     'view3dBtn', 'menuView3d'].forEach(id => {
         const el = $(id);
         if (el) el.disabled = !hasRoute;
     });
@@ -1368,10 +1395,11 @@ function onConnectionChange() {
    ============================================================ */
 
 const DB_NAME = 'gpx-offline-maps';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_TILES = 'tiles';
 const STORE_AREAS = 'areas';
 const STORE_SESSION = 'session';
+const STORE_TERRAIN = 'terrain';
 
 let db = null;
 
@@ -1388,6 +1416,7 @@ function initOfflineDB() {
             if (!database.objectStoreNames.contains(STORE_TILES)) database.createObjectStore(STORE_TILES, { keyPath: 'key' });
             if (!database.objectStoreNames.contains(STORE_AREAS)) database.createObjectStore(STORE_AREAS, { keyPath: 'id', autoIncrement: true });
             if (!database.objectStoreNames.contains(STORE_SESSION)) database.createObjectStore(STORE_SESSION, { keyPath: 'id' });
+            if (!database.objectStoreNames.contains(STORE_TERRAIN)) database.createObjectStore(STORE_TERRAIN, { keyPath: 'key' });
         };
     });
 }
@@ -2114,7 +2143,13 @@ function setProgress(done, failed, total) {
 
 /* ---------- Opgeslagen gebieden ---------- */
 
+let storageInfoRun = 0;
+
 async function loadStorageInfo() {
+    // Twee keer tegelijk binnenkomen kan: het venster openen en het tabblad
+    // kiezen roepen allebei. Zonder volgnummer vult de trage ronde de lijst
+    // die de snelle net heeft opgebouwd nog een tweede keer.
+    const run = ++storageInfoRun;
     const list = $('storageList');
     list.textContent = '';
 
@@ -2122,9 +2157,11 @@ async function loadStorageInfo() {
     try {
         areas = await getAllAreas();
     } catch (error) {
+        if (run !== storageInfoRun) return;
         list.textContent = 'De opslag kon niet gelezen worden.';
         return;
     }
+    if (run !== storageInfoRun) return;
 
     if (areas.length === 0) {
         const empty = document.createElement('p');
@@ -2189,15 +2226,557 @@ async function loadStorageInfo() {
         list.appendChild(item);
     });
 
+    /* De hoogtekaart voor de 3D-weergave staat los van de kaartgebieden */
+    if (db) {
+        try {
+            const count = await idbRequest(STORE_TERRAIN, 'readonly', store => store.count());
+            if (run !== storageInfoRun) return;
+            if (count > 0) {
+                const item = document.createElement('div');
+                item.className = 'storage-item';
+
+                const info = document.createElement('div');
+                info.className = 'storage-item-info';
+
+                const name = document.createElement('div');
+                name.className = 'storage-item-name';
+                name.textContent = 'Hoogtekaart voor de 3D-weergave';
+
+                const details = document.createElement('div');
+                details.className = 'storage-item-details';
+                details.textContent = `${count.toLocaleString('nl-BE')} tegels · ~${formatBytes(count * 150 / 1024)}`;
+
+                info.append(name, details);
+
+                const actions = document.createElement('div');
+                actions.className = 'btn-group';
+
+                const delBtn = document.createElement('button');
+                delBtn.className = 'btn btn-sm btn-danger-ghost';
+                delBtn.textContent = 'Verwijderen';
+                delBtn.addEventListener('click', async () => {
+                    if (!confirm('De bewaarde hoogtekaart verwijderen? De 3D-weergave haalt ze opnieuw op zodra je ze nodig hebt.')) return;
+                    try {
+                        const removed = await clearTerrainStore();
+                        await loadStorageInfo();
+                        toast(`Hoogtekaart verwijderd (${removed.toLocaleString('nl-BE')} tegels vrijgemaakt).`, 'success');
+                    } catch (error) {
+                        toast('Verwijderen mislukt: ' + (error.message || error), 'error');
+                    }
+                });
+                actions.appendChild(delBtn);
+
+                item.append(info, actions);
+                list.appendChild(item);
+            }
+        } catch (error) {
+            // Geen hoogtekaart in de opslag; dan valt er ook niets te tonen
+        }
+    }
+
     const quota = $('storageQuota');
+
     if (navigator.storage && navigator.storage.estimate) {
         try {
             const estimate = await navigator.storage.estimate();
+            if (run !== storageInfoRun) return;
             quota.textContent = `Opslag in gebruik: ${formatBytes(estimate.usage / 1048576)} van ${formatBytes(estimate.quota / 1048576)}`;
         } catch (e) {
             quota.textContent = '';
         }
     }
+}
+
+/* ============================================================
+   3D-weergave
+
+   Een kaart in perspectief vraagt een kaartbibliotheek die kan kantelen,
+   en Leaflet doet dat niet. Dit venster draait daarom op MapLibre GL: het
+   hoogtemodel van de Terrain Tiles van AWS Open Data geeft het reliëf, de
+   gewone kaarttegels liggen eroverheen. De kaart op het hoofdscherm blijft
+   Leaflet - die hangt vast aan de tekengereedschappen en de offline-opslag,
+   en daar zit geen reden om aan te komen.
+
+   De tegels lopen via een eigen protocol, zodat ze eerst uit IndexedDB
+   komen. Een gebied dat je offline hebt gezet, werkt hier dus ook.
+   ============================================================ */
+
+// Gebruikelijk voor 3D-kaarten: reliëf op een scherm oogt vlakker dan in het echt
+const V3D_EXAGGERATION = 1.5;
+const V3D_PITCH = 62;
+const V3D_DEM_MAX_ZOOM = 14;
+const V3D_PROTOCOL = 'gpxsplit';
+const V3D_DEM_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium';
+
+let v3d = {
+    open: false,
+    map: null,
+    loaded: false,
+    exaggeration: V3D_EXAGGERATION,
+    segments: [],
+    markers: [],
+    popup: null,
+    cumulative: null,
+    source: null       // de gpxData waarvoor de lijnen gemaakt zijn
+};
+
+/* ---------- Tegels: eerst uit de eigen opslag ---------- */
+
+let v3dProtocolAdded = false;
+
+function v3dAddProtocol() {
+    if (v3dProtocolAdded || typeof maplibregl === 'undefined') return;
+    v3dProtocolAdded = true;
+
+    maplibregl.addProtocol(V3D_PROTOCOL, async (params, controller) => {
+        const parts = params.url.replace(`${V3D_PROTOCOL}://`, '').split('/');
+        const [kind, z, x, y] = parts;
+        const data = kind === 'dem'
+            ? await v3dDemTile(z, x, y, controller)
+            : await v3dMapTile(z, x, y, controller);
+        return { data };
+    });
+}
+
+/** Kaarttegel: wat de offline-download al bewaarde, anders van het net. */
+async function v3dMapTile(z, x, y, controller) {
+    if (db) {
+        try {
+            const stored = await getTile(tileKey(z, x, y));
+            if (stored) return await (await fetch(stored)).arrayBuffer();
+        } catch (error) {
+            // Beschadigde opslag: dan halen we hem gewoon op
+        }
+    }
+
+    const response = await fetch(`https://tile.openstreetmap.org/${z}/${x}/${y}.png`,
+        { signal: controller.signal });
+    if (!response.ok) throw new Error(`tegel ${z}/${x}/${y}: ${response.status}`);
+    return await response.arrayBuffer();
+}
+
+/** Hoogtetegel: die bewaren we zelf, zodat een streek daarna offline werkt. */
+async function v3dDemTile(z, x, y, controller) {
+    const key = `dem/${z}/${x}/${y}`;
+
+    if (db) {
+        try {
+            const stored = await idbRequest(STORE_TERRAIN, 'readonly', store => store.get(key));
+            if (stored && stored.image) return stored.image;
+        } catch (error) {
+            // niets aan de hand: dan halen we hem op
+        }
+    }
+
+    const response = await fetch(`${V3D_DEM_URL}/${z}/${x}/${y}.png`, { signal: controller.signal });
+    if (!response.ok) throw new Error(`hoogtetegel ${z}/${x}/${y}: ${response.status}`);
+
+    const buffer = await response.arrayBuffer();
+    if (db) {
+        idbRequest(STORE_TERRAIN, 'readwrite', store =>
+            store.put({ key, image: buffer, timestamp: Date.now() })).catch(() => {});
+    }
+    return buffer;
+}
+
+/* ---------- De kaart ---------- */
+
+function v3dStyle() {
+    return {
+        version: 8,
+        sources: {
+            kaart: {
+                type: 'raster',
+                tiles: [`${V3D_PROTOCOL}://map/{z}/{x}/{y}`],
+                tileSize: 256,
+                maxzoom: 17,
+                attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>'
+            },
+            dem: {
+                type: 'raster-dem',
+                tiles: [`${V3D_PROTOCOL}://dem/{z}/{x}/{y}`],
+                tileSize: 256,
+                maxzoom: V3D_DEM_MAX_ZOOM,
+                encoding: 'terrarium',
+                attribution: 'Hoogte: <a href="https://registry.opendata.aws/terrain-tiles/" target="_blank" rel="noopener">AWS Terrain Tiles</a>'
+            }
+        },
+        layers: [
+            { id: 'ondergrond', type: 'background', paint: { 'background-color': '#dde3e9' } },
+            {
+                id: 'kaart', type: 'raster', source: 'kaart',
+                // Wat bleker: dan springt de route eruit, en niet de paadjes die
+                // de kaart zelf al tekent.
+                paint: { 'raster-saturation': -0.55, 'raster-contrast': -0.12, 'raster-brightness-max': 0.94 }
+            }
+        ]
+    };
+}
+
+/** Eén lijn per dag, met de kleur die de etappe ook in het paneel heeft. */
+function v3dRouteData() {
+    const features = [];
+    const segments = [];
+
+    getSegments().forEach((segment, index, all) => {
+        const points = gpxData.slice(segment.start, segment.end + 1);
+        const stats = calculateSegmentStats(points, segment.start);
+        const color = cssVar(getDifficulty(stats.equivalentKm).varName);
+        const label = all.length === 1 ? 'Volledige route' : `Dag ${index + 1}`;
+
+        let west = Infinity, south = Infinity, east = -Infinity, north = -Infinity;
+
+        // Een sprong tussen twee trackdelen is niet gewandeld: aparte lijn
+        for (const run of splitRuns(points)) {
+            if (run.length < 2) continue;
+            const coordinates = run.map(p => {
+                if (p.lon < west) west = p.lon;
+                if (p.lon > east) east = p.lon;
+                if (p.lat < south) south = p.lat;
+                if (p.lat > north) north = p.lat;
+                return [p.lon, p.lat];
+            });
+            features.push({
+                type: 'Feature',
+                properties: { color, label },
+                geometry: { type: 'LineString', coordinates }
+            });
+        }
+
+        segments.push({
+            label, color,
+            km: stats.distance,
+            gain: stats.elevationGain,
+            bounds: isFinite(west) ? [[west, south], [east, north]] : null
+        });
+    });
+
+    v3d.segments = segments;
+    return { type: 'FeatureCollection', features };
+}
+
+function v3dBounds() {
+    let west = Infinity, south = Infinity, east = -Infinity, north = -Infinity;
+    for (const p of gpxData) {
+        if (p.lon < west) west = p.lon;
+        if (p.lon > east) east = p.lon;
+        if (p.lat < south) south = p.lat;
+        if (p.lat > north) north = p.lat;
+    }
+    return isFinite(west) ? [[west, south], [east, north]] : null;
+}
+
+/** Peiling van begin naar eind, zodat de camera langs de route kijkt. */
+function v3dBearing() {
+    const a = gpxData[0];
+    const b = gpxData[gpxData.length - 1];
+    if (!a || !b) return 0;
+
+    const r = Math.PI / 180;
+    const y = Math.sin((b.lon - a.lon) * r) * Math.cos(b.lat * r);
+    const x = Math.cos(a.lat * r) * Math.sin(b.lat * r) -
+        Math.sin(a.lat * r) * Math.cos(b.lat * r) * Math.cos((b.lon - a.lon) * r);
+    return Math.atan2(y, x) / r;
+}
+
+/* ---------- Punten op de kaart ---------- */
+
+function v3dClearMarkers() {
+    v3d.markers.forEach(marker => marker.remove());
+    v3d.markers = [];
+}
+
+function v3dEndElement(kind) {
+    const el = document.createElement('div');
+    el.className = `v3d-end ${kind}`;
+    el.title = kind === 'start' ? 'Start' : 'Eind';
+    return el;
+}
+
+function v3dAddMarkers() {
+    v3dClearMarkers();
+    if (!v3d.map || gpxData.length < 2) return;
+
+    for (const marker of splitMarkers) {
+        const point = gpxData[marker.pointIndex];
+        if (!point) continue;
+
+        const cfg = markerTypes[marker.markerType] || markerTypes.split;
+        const el = document.createElement('div');
+        el.className = 'v3d-pin';
+        el.textContent = cfg.icon;
+        el.title = marker.markerName || cfg.name;
+
+        v3d.markers.push(new maplibregl.Marker({ element: el, anchor: 'bottom' })
+            .setLngLat([point.lon, point.lat])
+            .addTo(v3d.map));
+    }
+
+    const first = gpxData[0];
+    const last = gpxData[gpxData.length - 1];
+    v3d.markers.push(new maplibregl.Marker({ element: v3dEndElement('start') })
+        .setLngLat([first.lon, first.lat]).addTo(v3d.map));
+    v3d.markers.push(new maplibregl.Marker({ element: v3dEndElement('finish') })
+        .setLngLat([last.lon, last.lat]).addTo(v3d.map));
+}
+
+/* ---------- Legende ---------- */
+
+function v3dBuildLegend() {
+    const host = $('view3dLegend');
+    host.textContent = '';
+
+    v3d.segments.forEach((segment) => {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'view3d-legend-row';
+        row.style.setProperty('--c', segment.color);
+        row.title = `Inzoomen op ${segment.label.toLowerCase()}`;
+
+        const swatch = document.createElement('span');
+        swatch.className = 'swatch';
+
+        const name = document.createElement('span');
+        name.className = 'name';
+        name.textContent = segment.label;
+
+        const meta = document.createElement('span');
+        meta.className = 'meta';
+        meta.textContent = `${nf(segment.km)} km · ${nf(segment.gain, 0)} hm`;
+
+        row.append(swatch, name, meta);
+        row.addEventListener('click', () => {
+            if (!v3d.map || !segment.bounds) return;
+            // Gekanteld schuift een inkadering naar de bovenrand, want de
+            // camera kijkt van de kijker weg; extra ruimte bovenaan duwt de
+            // dag terug naar het midden.
+            v3d.map.fitBounds(segment.bounds, {
+                padding: { top: Math.round(v3d.map.getCanvas().clientHeight * 0.3), bottom: 70, left: 60, right: 60 },
+                maxZoom: 15,
+                duration: 800
+            });
+        });
+        host.appendChild(row);
+    });
+
+    host.hidden = v3d.segments.length === 0;
+}
+
+/* ---------- Afstand tot elk punt, voor het leesvenstertje ---------- */
+
+function v3dCumulative() {
+    if (v3d.source === gpxData && v3d.cumulative) return v3d.cumulative;
+
+    const cumulative = new Array(gpxData.length).fill(0);
+    for (let i = 1; i < gpxData.length; i++) {
+        cumulative[i] = cumulative[i - 1] + (gpxData[i].brk ? 0 : calculateDistance(gpxData[i - 1], gpxData[i]));
+    }
+    v3d.cumulative = cumulative;
+    return cumulative;
+}
+
+/* ---------- Opbouwen en bijwerken ---------- */
+
+function v3dApplyTerrain() {
+    if (!v3d.map || !v3d.loaded) return;
+    v3d.map.setTerrain({ source: 'dem', exaggeration: v3d.exaggeration });
+}
+
+function v3dSyncExag() {
+    const input = $('view3dExag');
+    if (!input) return;
+
+    input.value = String(v3d.exaggeration);
+    $('view3dExagOut').textContent = `×${nf(v3d.exaggeration, v3d.exaggeration % 1 ? 1 : 0)}`;
+}
+
+/** De route opnieuw op de kaart zetten; de camera blijft staan. */
+function v3dUpdateRoute() {
+    if (!v3d.map || !v3d.loaded) return;
+
+    const source = v3d.map.getSource('route');
+    if (source) source.setData(v3dRouteData());
+
+    v3d.source = gpxData;
+    v3dAddMarkers();
+    v3dBuildLegend();
+}
+
+/** Camera terug naar de beginstand: hele route in beeld, gekanteld. */
+function v3dHomeView() {
+    if (!v3d.map) return;
+    const bounds = v3dBounds();
+    if (!bounds) return;
+
+    v3d.map.fitBounds(bounds, { padding: 60, bearing: 0, pitch: 0, duration: 0 });
+    v3dWhenIdle(3000).then(() => {
+        if (!v3d.open || !v3d.map) return;
+        v3d.map.easeTo({
+            pitch: V3D_PITCH,
+            bearing: v3dBearing(),
+            // Kantelen duwt het verre eind van de route uit beeld, dus
+            // gaan we een stapje terug in plaats van dichterbij
+            zoom: v3d.map.getZoom() - 0.35,
+            duration: 900
+        });
+    });
+}
+
+/**
+ * Wachten tot de kaart klaar is met laden, of hoogstens zo lang. MapLibre
+ * negeert hoogtes die tijdens een beweging binnenkomen; begin je te vroeg,
+ * dan eindigt de camera ín de berg en zie je een lege kaart.
+ */
+function v3dWhenIdle(ms) {
+    return new Promise(resolve => {
+        if (!v3d.map) { resolve(); return; }
+        const done = () => { clearTimeout(timer); v3d.map.off('idle', done); resolve(); };
+        const timer = setTimeout(done, ms);
+        v3d.map.once('idle', done);
+    });
+}
+
+function v3dCreateMap() {
+    v3dAddProtocol();
+
+    v3d.map = new maplibregl.Map({
+        container: $('view3dMap'),
+        style: v3dStyle(),
+        bounds: v3dBounds(),
+        fitBoundsOptions: { padding: 60 },
+        maxPitch: 75,
+        attributionControl: { compact: true }
+    });
+
+    v3d.map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
+
+    v3d.map.on('load', () => {
+        v3d.loaded = true;
+
+        v3d.map.addSource('route', { type: 'geojson', data: v3dRouteData() });
+
+        const round = { 'line-join': 'round', 'line-cap': 'round' };
+        v3d.map.addLayer({
+            id: 'route-schaduw', type: 'line', source: 'route', layout: round,
+            paint: { 'line-color': '#111827', 'line-width': 12, 'line-opacity': 0.3, 'line-blur': 3 }
+        });
+        v3d.map.addLayer({
+            id: 'route-rand', type: 'line', source: 'route', layout: round,
+            paint: { 'line-color': '#ffffff', 'line-width': 8 }
+        });
+        v3d.map.addLayer({
+            id: 'route-lijn', type: 'line', source: 'route', layout: round,
+            paint: { 'line-color': ['coalesce', ['get', 'color'], '#2563eb'], 'line-width': 4.5 }
+        });
+
+        v3d.source = gpxData;
+        v3dAddMarkers();
+        v3dBuildLegend();
+        v3dApplyTerrain();
+        v3dHomeView();
+
+        v3d.map.on('mousemove', 'route-lijn', v3dShowReadout);
+        v3d.map.on('mouseleave', 'route-lijn', v3dHideReadout);
+    });
+
+    v3d.map.on('error', (e) => {
+        // Eén tegel die niet komt is geen ramp; dat meldt MapLibre zelf al.
+        console.warn('3D-weergave:', e && e.error ? e.error.message : e);
+    });
+}
+
+/* ---------- Hoogte aanwijzen ---------- */
+
+function v3dShowReadout(e) {
+    if (!v3d.map) return;
+
+    const { index } = findClosestPointIndex({ lat: e.lngLat.lat, lng: e.lngLat.lng });
+    const point = gpxData[index];
+    if (!point) return;
+
+    const ele = trackSmoothed()[index];
+    const km = v3dCumulative()[index];
+    const feature = e.features && e.features[0];
+    const label = feature && feature.properties ? feature.properties.label : '';
+
+    const text = `<strong>${nf(ele, 0)} m</strong> · ${nf(km)} km${label ? ' · ' + label : ''}`;
+
+    if (!v3d.popup) {
+        v3d.popup = new maplibregl.Popup({
+            closeButton: false, closeOnClick: false, className: 'v3d-readout', offset: 12
+        });
+    }
+    v3d.popup.setLngLat([point.lon, point.lat]).setHTML(text).addTo(v3d.map);
+    v3d.map.getCanvas().style.cursor = 'crosshair';
+}
+
+function v3dHideReadout() {
+    if (v3d.popup) v3d.popup.remove();
+    if (v3d.map) v3d.map.getCanvas().style.cursor = '';
+}
+
+/* ---------- Venster openen en sluiten ---------- */
+
+function open3DView() {
+    if (gpxData.length < 2) { toast('Open eerst een route.', 'warn'); return; }
+
+    if (typeof maplibregl === 'undefined') {
+        toast('De 3D-kaart kon niet geladen worden. Met verbinding lukt het de eerste keer wel.', 'error');
+        return;
+    }
+
+    v3d.open = true;
+    $('view3d').hidden = false;
+
+    const total = gpxData.length ? v3dCumulative()[gpxData.length - 1] : 0;
+    $('view3dSub').textContent = [trackName, `${nf(total)} km`].filter(Boolean).join(' · ');
+    v3dSyncExag();
+
+    if (!v3d.map) {
+        v3dCreateMap();
+    } else {
+        v3d.map.resize();
+        if (v3d.source !== gpxData) { v3dUpdateRoute(); v3dHomeView(); }
+    }
+
+    $('view3dClose').focus();
+}
+
+function close3DView() {
+    if (!v3d.open) return;
+
+    v3d.open = false;
+    v3dHideReadout();
+    $('view3d').hidden = true;
+
+    const button = $('view3dBtn');
+    if (button && !button.disabled) button.focus();
+}
+
+function toggle3DView() {
+    if (v3d.open) close3DView();
+    else open3DView();
+}
+
+/** Na een wijziging in de dagen of de instellingen. */
+function refresh3DScene() {
+    if (!v3d.open) return;
+    if (gpxData.length < 2) { close3DView(); return; }
+    v3dUpdateRoute();
+}
+
+/** Alle bewaarde hoogtetegels wissen. */
+async function clearTerrainStore() {
+    if (!db) return 0;
+
+    const count = await idbRequest(STORE_TERRAIN, 'readonly', store => store.count());
+    await idbRequest(STORE_TERRAIN, 'readwrite', store => store.clear());
+
+    if (v3d.map && v3d.loaded) {
+        const source = v3d.map.getSource('dem');
+        if (source && source.reload) source.reload();
+    }
+    return count || 0;
 }
 
 /* ============================================================
@@ -2434,6 +3013,21 @@ function wireEvents() {
     $('offlineMapBtn').addEventListener('click', openOfflineMapModal);
     $('menuOffline').addEventListener('click', () => { closeMenu(); openOfflineMapModal(); });
 
+    /* 3D-weergave */
+    $('view3dBtn').addEventListener('click', open3DView);
+    $('menuView3d').addEventListener('click', () => { closeMenu(); open3DView(); });
+    $('view3dClose').addEventListener('click', close3DView);
+    $('view3dReset').addEventListener('click', v3dHomeView);
+    $('view3dNorth').addEventListener('click', () => {
+        if (v3d.map) v3d.map.easeTo({ bearing: 0, duration: 600 });
+    });
+    $('view3dExag').addEventListener('input', (e) => {
+        v3d.exaggeration = Math.max(1, parseFloat(e.target.value) || 1);
+        v3dSyncExag();
+        v3dApplyTerrain();
+    });
+    window.addEventListener('resize', () => { if (v3d.open && v3d.map) v3d.map.resize(); });
+
     /* Paneel */
     $('panelToggle').addEventListener('click', () => {
         setPanelCollapsed(!$('panel').classList.contains('collapsed'));
@@ -2508,6 +3102,7 @@ function wireEvents() {
         const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
 
         if (e.key === 'Escape') {
+            if (v3d.open) { close3DView(); return; }
             if (drawing.active) { cancelDrawing(); openModal('offlineMapModal'); return; }
             if (closeTopModal()) return;
             if (isAddingPoint) setAddMode(false);
@@ -2517,6 +3112,9 @@ function wireEvents() {
         const openDialog = document.querySelector('.modal.open');
         if (e.key === 'Tab' && openDialog) { trapFocus(e, openDialog); return; }
         if (typing || openDialog) return;
+
+        if (e.key === '3') { if (v3d.open || gpxData.length > 1) toggle3DView(); return; }
+        if (v3d.open) return;      // de andere sneltoetsen horen bij de kaart
 
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); return; }
         if (e.key.toLowerCase() === 'a' && gpxData.length) setAddMode(!isAddingPoint);

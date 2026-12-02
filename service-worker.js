@@ -5,7 +5,7 @@
    naar de verkeerde plek wijzen.
    ============================================================ */
 
-const CACHE_NAME = 'gpx-splitter-v3';
+const CACHE_NAME = 'gpx-splitter-v6';
 
 const APP_SHELL = [
     './',
@@ -17,7 +17,9 @@ const APP_SHELL = [
     './icons/icon-192.png',
     './icons/icon-512.png',
     'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css',
-    'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'
+    'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js',
+    'https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css',
+    'https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js'
 ];
 
 /* Installeren: elk bestand apart, zodat één kapotte URL niet de hele
@@ -51,14 +53,19 @@ function isTileRequest(url) {
     return url.hostname.endsWith('tile.openstreetmap.org');
 }
 
+// Hoogtetegels voor de 3D-weergave; die bewaart de app zelf, ontcijferd
+function isTerrainRequest(url) {
+    return url.hostname.endsWith('amazonaws.com') && url.pathname.includes('/terrarium/');
+}
+
 self.addEventListener('fetch', event => {
     const request = event.request;
     if (request.method !== 'GET') return;
 
     const url = new URL(request.url);
 
-    // Kaarttegels regelt de app zelf via IndexedDB; hier niets doen.
-    if (isTileRequest(url)) return;
+    // Kaart- en hoogtetegels regelt de app zelf via IndexedDB; hier niets doen.
+    if (isTileRequest(url) || isTerrainRequest(url)) return;
 
     // Pagina openen: eerst het netwerk (zo zie je updates), anders de cache.
     if (request.mode === 'navigate') {

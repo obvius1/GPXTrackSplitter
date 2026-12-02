@@ -17,7 +17,9 @@
     <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
 
     <link rel="preconnect" href="https://tile.openstreetmap.org" crossorigin>
+    <link rel="preconnect" href="https://s3.amazonaws.com" crossorigin>
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="anonymous">
+    <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" crossorigin="anonymous">
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -73,6 +75,10 @@
         <button id="fitRouteBtn" class="tool-btn" title="Hele route in beeld (F)" disabled>
             <span class="tool-icon" aria-hidden="true">&#10530;</span>
             <span class="tool-label">Route</span>
+        </button>
+        <button id="view3dBtn" class="tool-btn" title="3D-weergave van het hoogteprofiel (3)" disabled>
+            <span class="tool-icon" aria-hidden="true">&#127956;</span>
+            <span class="tool-label">3D</span>
         </button>
         <button id="offlineMapBtn" class="tool-btn" title="Offline kaart beheren">
             <span class="tool-icon" aria-hidden="true">&#128229;</span>
@@ -143,7 +149,8 @@
             <button id="menuExportGpx" class="menu-button" disabled>&#11015; Dagetappes exporteren</button>
             <hr class="menu-sep">
             <button id="menuAutoSplit" class="menu-button" disabled>&#10022; Automatisch verdelen</button>
-            <button id="menuOffline" class="menu-button">&#128229; Offline kaart</button>
+                <button id="menuView3d" class="menu-button" disabled>&#127956; 3D-weergave</button>
+        <button id="menuOffline" class="menu-button">&#128229; Offline kaart</button>
             <button id="menuSettings" class="menu-button">&#9881; Instellingen</button>
             <hr class="menu-sep">
             <button id="menuClear" class="menu-button danger" disabled>&#128465; Alles wissen</button>
@@ -335,7 +342,38 @@
         </div>
     </div>
 
+    <!-- ============ 3D-weergave ============ -->
+    <div id="view3d" class="view3d" role="dialog" aria-modal="true" aria-labelledby="view3dTitle" hidden>
+        <div id="view3dMap" class="view3d-map"></div>
+
+        <div class="view3d-top">
+            <div class="view3d-title">
+                <strong id="view3dTitle">3D-weergave</strong>
+                <span id="view3dSub"></span>
+            </div>
+            <button id="view3dClose" class="btn btn-icon" aria-label="3D-weergave sluiten" title="Sluiten (Esc)">&times;</button>
+        </div>
+
+        <div class="view3d-bottom">
+            <div class="view3d-card view3d-legend" id="view3dLegend"></div>
+
+            <div class="view3d-card view3d-controls">
+                <div class="view3d-slider-row">
+                    <label for="view3dExag">Hoogte</label>
+                    <input type="range" id="view3dExag" min="1" max="4" step="0.1" value="1.5">
+                    <output id="view3dExagOut" class="value-badge small">&times;1,5</output>
+                </div>
+                <div class="view3d-buttons">
+                    <button id="view3dReset" class="btn">Beginstand</button>
+                    <button id="view3dNorth" class="btn" title="Noorden boven">Noorden</button>
+                </div>
+                <p class="view3d-hint">Rechtermuisknop of <kbd>Ctrl</kbd> + slepen draait en kantelt &middot; twee vingers op een scherm &middot; scrollen zoomt</p>
+            </div>
+        </div>
+    </div>
+
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin="anonymous"></script>
+    <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js" crossorigin="anonymous"></script>
     <script src="app.js"></script>
 </body>
 </html>
