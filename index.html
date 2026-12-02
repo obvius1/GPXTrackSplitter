@@ -17,7 +17,9 @@
     <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
 
     <link rel="preconnect" href="https://tile.openstreetmap.org" crossorigin>
+    <link rel="preconnect" href="https://s3.amazonaws.com" crossorigin>
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="anonymous">
+    <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" crossorigin="anonymous">
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -342,9 +344,7 @@
 
     <!-- ============ 3D-weergave ============ -->
     <div id="view3d" class="view3d" role="dialog" aria-modal="true" aria-labelledby="view3dTitle" hidden>
-        <canvas id="view3dCanvas" class="view3d-canvas"></canvas>
-
-        <div id="view3dTip" class="view3d-tip" hidden></div>
+        <div id="view3dMap" class="view3d-map"></div>
 
         <div class="view3d-top">
             <div class="view3d-title">
@@ -360,21 +360,20 @@
             <div class="view3d-card view3d-controls">
                 <div class="view3d-slider-row">
                     <label for="view3dExag">Hoogte</label>
-                    <input type="range" id="view3dExag" min="1" max="20" step="0.5" value="3">
-                    <output id="view3dExagOut" class="value-badge small">&times;3</output>
+                    <input type="range" id="view3dExag" min="1" max="4" step="0.1" value="1.5">
+                    <output id="view3dExagOut" class="value-badge small">&times;1,5</output>
                 </div>
                 <div class="view3d-buttons">
-                    <button id="view3dTerrain" class="btn" aria-pressed="false" title="Het landschap rond de route erbij halen">&#9968; Terrein</button>
                     <button id="view3dReset" class="btn">Beginstand</button>
                     <button id="view3dNorth" class="btn" title="Noorden boven">Noorden</button>
                 </div>
-                <p class="view3d-status" id="view3dStatus"></p>
-                <p class="view3d-hint">Slepen draait en kantelt &middot; scrollen zoomt &middot; <kbd>Shift</kbd> of de middelste knop verschuift</p>
+                <p class="view3d-hint">Rechtermuisknop of <kbd>Ctrl</kbd> + slepen draait en kantelt &middot; twee vingers op een scherm &middot; scrollen zoomt</p>
             </div>
         </div>
     </div>
 
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin="anonymous"></script>
+    <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js" crossorigin="anonymous"></script>
     <script src="app.js"></script>
 </body>
 </html>

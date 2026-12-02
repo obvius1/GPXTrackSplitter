@@ -4,7 +4,7 @@
    etappe en bewaart kaarttegels offline.
    ============================================================ */
 
-const APP_VERSION = '3.2';
+const APP_VERSION = '3.3';
 
 /* ---------- Status ---------- */
 let map = null;
@@ -2244,7 +2244,7 @@ async function loadStorageInfo() {
 
                 const details = document.createElement('div');
                 details.className = 'storage-item-details';
-                details.textContent = `${count.toLocaleString('nl-BE')} tegels · ~${formatBytes(count * 128 / 1024)}`;
+                details.textContent = `${count.toLocaleString('nl-BE')} tegels · ~${formatBytes(count * 150 / 1024)}`;
 
                 info.append(name, details);
 
@@ -2290,738 +2290,243 @@ async function loadStorageInfo() {
 /* ============================================================
    3D-weergave
 
-   Leaflet kantelt niet, en een kaart in perspectief zou een andere
-   kaartbibliotheek vragen - en daarmee het hele offline-tegelsysteem.
-   Daarom staat het reliëf in een eigen venster: de route als een lint
-   dat met de hoogte meegaat, hier zelf op een canvas geprojecteerd.
-   Geen extra bibliotheek, dus ook offline gewoon beschikbaar.
+   Een kaart in perspectief vraagt een kaartbibliotheek die kan kantelen,
+   en Leaflet doet dat niet. Dit venster draait daarom op MapLibre GL: het
+   hoogtemodel van de Terrain Tiles van AWS Open Data geeft het reliëf, de
+   gewone kaarttegels liggen eroverheen. De kaart op het hoofdscherm blijft
+   Leaflet - die hangt vast aan de tekengereedschappen en de offline-opslag,
+   en daar zit geen reden om aan te komen.
+
+   De tegels lopen via een eigen protocol, zodat ze eerst uit IndexedDB
+   komen. Een gebied dat je offline hebt gezet, werkt hier dus ook.
    ============================================================ */
 
-const V3D_MAX_SAMPLES = 1200;
-const V3D_FOV = 0.85;        // kijkhoek in radialen
-const V3D_NEAR = 2;          // meter voor de camera; daarachter tekenen we niet
-const V3D_LIGHT = { x: -0.51, y: -0.86 };   // vaste lichtrichting, horizontaal
+// Gebruikelijk voor 3D-kaarten: reliëf op een scherm oogt vlakker dan in het echt
+const V3D_EXAGGERATION = 1.5;
+const V3D_PITCH = 62;
+const V3D_DEM_MAX_ZOOM = 14;
+const V3D_PROTOCOL = 'gpxsplit';
+const V3D_DEM_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium';
 
 let v3d = {
     open: false,
-    canvas: null,
-    ctx: null,
-    width: 0, height: 0, dpr: 1,
-    samples: [],      // {x, y, e, ele, km, seg, brk} - x/y in meter vanaf het midden
-    screen: [],       // geprojecteerde toppunten van de laatste tekening
-    segments: [],     // {start, end, color, label, km, gain}
-    pins: [],         // {x, y, e, icon, label, small}
-    extent: { x: 1, y: 1 },
-    span: 1000,
-    midE: 0,
-    exaggeration: 3,
-    camera: { az: 0.7, pitch: 0.42, dist: 1500, panX: 0, panY: 0 },
-    offset: { x: 0, y: 0 },   // verschuiving in beeldpunten, voor het inkaderen
-    origin: null,             // {lat0, lon0, mPerLat, mPerLon} van het plaatselijke assenkruis
-    groundEle: 0,             // hoogte van de bodem, in meter boven zeeniveau
-    screenBase: null,         // voetpunten van de laatste tekening
-    home: null,
-    pointers: new Map(),
-    drag: null,
-    pinch: 0,
-    hover: null,
-    frame: 0
+    map: null,
+    loaded: false,
+    exaggeration: V3D_EXAGGERATION,
+    segments: [],
+    markers: [],
+    popup: null,
+    cumulative: null,
+    source: null       // de gpxData waarvoor de lijnen gemaakt zijn
 };
 
-/* ---------- Kleuren ---------- */
+/* ---------- Tegels: eerst uit de eigen opslag ---------- */
 
-function v3dRgb(color) {
-    const value = (color || '').trim();
+let v3dProtocolAdded = false;
 
-    if (value.startsWith('#')) {
-        const hex = value.slice(1);
-        const full = hex.length === 3 ? hex.split('').map(c => c + c).join('') : hex.slice(0, 6);
-        const n = parseInt(full, 16);
-        if (full.length === 6 && !isNaN(n)) return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+function v3dAddProtocol() {
+    if (v3dProtocolAdded || typeof maplibregl === 'undefined') return;
+    v3dProtocolAdded = true;
+
+    maplibregl.addProtocol(V3D_PROTOCOL, async (params, controller) => {
+        const parts = params.url.replace(`${V3D_PROTOCOL}://`, '').split('/');
+        const [kind, z, x, y] = parts;
+        const data = kind === 'dem'
+            ? await v3dDemTile(z, x, y, controller)
+            : await v3dMapTile(z, x, y, controller);
+        return { data };
+    });
+}
+
+/** Kaarttegel: wat de offline-download al bewaarde, anders van het net. */
+async function v3dMapTile(z, x, y, controller) {
+    if (db) {
+        try {
+            const stored = await getTile(tileKey(z, x, y));
+            if (stored) return await (await fetch(stored)).arrayBuffer();
+        } catch (error) {
+            // Beschadigde opslag: dan halen we hem gewoon op
+        }
     }
 
-    const parts = value.match(/\d+(?:\.\d+)?/g);
-    if (parts && parts.length >= 3) return { r: +parts[0], g: +parts[1], b: +parts[2] };
-
-    return { r: 37, g: 99, b: 235 };
+    const response = await fetch(`https://tile.openstreetmap.org/${z}/${x}/${y}.png`,
+        { signal: controller.signal });
+    if (!response.ok) throw new Error(`tegel ${z}/${x}/${y}: ${response.status}`);
+    return await response.arrayBuffer();
 }
 
-function v3dMix(a, b, t) {
-    return { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t };
-}
+/** Hoogtetegel: die bewaren we zelf, zodat een streek daarna offline werkt. */
+async function v3dDemTile(z, x, y, controller) {
+    const key = `dem/${z}/${x}/${y}`;
 
-function v3dCss(c) {
-    const f = (v) => Math.round(Math.min(255, Math.max(0, v)));
-    return `rgb(${f(c.r)},${f(c.g)},${f(c.b)})`;
-}
-
-/* ---------- De route omzetten naar een scène ---------- */
-
-function build3DScene(keepCamera = false) {
-    if (gpxData.length < 2) {
-        v3d.samples = [];
-        v3d.segments = [];
-        v3d.pins = [];
-        return false;
+    if (db) {
+        try {
+            const stored = await idbRequest(STORE_TERRAIN, 'readonly', store => store.get(key));
+            if (stored && stored.image) return stored.image;
+        } catch (error) {
+            // niets aan de hand: dan halen we hem op
+        }
     }
 
-    const smoothed = trackSmoothed();
+    const response = await fetch(`${V3D_DEM_URL}/${z}/${x}/${y}.png`, { signal: controller.signal });
+    if (!response.ok) throw new Error(`hoogtetegel ${z}/${x}/${y}: ${response.status}`);
 
-    // Dezelfde dagen en kleuren als in het paneel
-    const segments = getSegments().map((segment, index, all) => {
+    const buffer = await response.arrayBuffer();
+    if (db) {
+        idbRequest(STORE_TERRAIN, 'readwrite', store =>
+            store.put({ key, image: buffer, timestamp: Date.now() })).catch(() => {});
+    }
+    return buffer;
+}
+
+/* ---------- De kaart ---------- */
+
+function v3dStyle() {
+    return {
+        version: 8,
+        sources: {
+            kaart: {
+                type: 'raster',
+                tiles: [`${V3D_PROTOCOL}://map/{z}/{x}/{y}`],
+                tileSize: 256,
+                maxzoom: 17,
+                attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>'
+            },
+            dem: {
+                type: 'raster-dem',
+                tiles: [`${V3D_PROTOCOL}://dem/{z}/{x}/{y}`],
+                tileSize: 256,
+                maxzoom: V3D_DEM_MAX_ZOOM,
+                encoding: 'terrarium',
+                attribution: 'Hoogte: <a href="https://registry.opendata.aws/terrain-tiles/" target="_blank" rel="noopener">AWS Terrain Tiles</a>'
+            }
+        },
+        layers: [
+            { id: 'ondergrond', type: 'background', paint: { 'background-color': '#dde3e9' } },
+            {
+                id: 'kaart', type: 'raster', source: 'kaart',
+                // Wat bleker: dan springt de route eruit, en niet de paadjes die
+                // de kaart zelf al tekent.
+                paint: { 'raster-saturation': -0.55, 'raster-contrast': -0.12, 'raster-brightness-max': 0.94 }
+            }
+        ]
+    };
+}
+
+/** Eén lijn per dag, met de kleur die de etappe ook in het paneel heeft. */
+function v3dRouteData() {
+    const features = [];
+    const segments = [];
+
+    getSegments().forEach((segment, index, all) => {
         const points = gpxData.slice(segment.start, segment.end + 1);
         const stats = calculateSegmentStats(points, segment.start);
-        return {
-            start: segment.start,
-            end: segment.end,
-            color: cssVar(getDifficulty(stats.equivalentKm).varName),
-            label: all.length === 1 ? 'Volledige route' : `Dag ${index + 1}`,
+        const color = cssVar(getDifficulty(stats.equivalentKm).varName);
+        const label = all.length === 1 ? 'Volledige route' : `Dag ${index + 1}`;
+
+        let west = Infinity, south = Infinity, east = -Infinity, north = -Infinity;
+
+        // Een sprong tussen twee trackdelen is niet gewandeld: aparte lijn
+        for (const run of splitRuns(points)) {
+            if (run.length < 2) continue;
+            const coordinates = run.map(p => {
+                if (p.lon < west) west = p.lon;
+                if (p.lon > east) east = p.lon;
+                if (p.lat < south) south = p.lat;
+                if (p.lat > north) north = p.lat;
+                return [p.lon, p.lat];
+            });
+            features.push({
+                type: 'Feature',
+                properties: { color, label },
+                geometry: { type: 'LineString', coordinates }
+            });
+        }
+
+        segments.push({
+            label, color,
             km: stats.distance,
-            gain: stats.elevationGain
-        };
+            gain: stats.elevationGain,
+            bounds: isFinite(west) ? [[west, south], [east, north]] : null
+        });
     });
 
-    // Niet elk punt tekenen, maar wel de dagovergangen, de breuken tussen
-    // trackdelen en het begin- en eindpunt: daar mag niets verschuiven.
-    const keep = new Set([0, gpxData.length - 1]);
-    segments.forEach(s => { keep.add(s.start); keep.add(s.end); });
-    for (let i = 1; i < gpxData.length; i++) {
-        if (gpxData[i].brk) { keep.add(i - 1); keep.add(i); }
-    }
-    const step = Math.max(1, Math.ceil(gpxData.length / V3D_MAX_SAMPLES));
-    for (let i = 0; i < gpxData.length; i += step) keep.add(i);
-    const indices = Array.from(keep).sort((a, b) => a - b);
-
-    // Afgelegde afstand tot elk punt, voor het leesvenstertje
-    const cumulative = new Array(gpxData.length).fill(0);
-    for (let i = 1; i < gpxData.length; i++) {
-        cumulative[i] = cumulative[i - 1] + (gpxData[i].brk ? 0 : calculateDistance(gpxData[i - 1], gpxData[i]));
-    }
-
-    let minLat = Infinity, maxLat = -Infinity, minLon = Infinity, maxLon = -Infinity;
-    let minEle = Infinity, maxEle = -Infinity;
-
-    for (let i = 0; i < gpxData.length; i++) {
-        const p = gpxData[i];
-        if (p.lat < minLat) minLat = p.lat;
-        if (p.lat > maxLat) maxLat = p.lat;
-        if (p.lon < minLon) minLon = p.lon;
-        if (p.lon > maxLon) maxLon = p.lon;
-        if (smoothed[i] < minEle) minEle = smoothed[i];
-        if (smoothed[i] > maxEle) maxEle = smoothed[i];
-    }
-
-    const lat0 = (minLat + maxLat) / 2;
-    const lon0 = (minLon + maxLon) / 2;
-    const mPerLat = 110540;
-    const mPerLon = 111320 * Math.cos(lat0 * Math.PI / 180);
-    const toLocal = (p) => ({ x: (p.lon - lon0) * mPerLon, y: (p.lat - lat0) * mPerLat });
-
-    // De bodem ligt een eindje onder het laagste punt, zodat het lint
-    // overal hoogte heeft en de route niet in de grond verdwijnt.
-    const range = Math.max(1, maxEle - minEle);
-    const groundEle = minEle - Math.max(20, range * 0.12);
-
-    let segPtr = 0;
-    const samples = indices.map(i => {
-        while (segPtr < segments.length - 1 && i >= segments[segPtr].end) segPtr++;
-        const local = toLocal(gpxData[i]);
-        return {
-            x: local.x,
-            y: local.y,
-            e: smoothed[i] - groundEle,
-            ele: smoothed[i],
-            km: cumulative[i],
-            seg: segPtr,
-            brk: !!gpxData[i].brk
-        };
-    });
-
-    const pins = splitMarkers.map(marker => {
-        const i = Math.min(Math.max(marker.pointIndex, 0), gpxData.length - 1);
-        const local = toLocal(gpxData[i]);
-        const cfg = markerTypes[marker.markerType] || markerTypes.split;
-        return {
-            x: local.x,
-            y: local.y,
-            e: smoothed[i] - groundEle,
-            icon: cfg.icon,
-            label: marker.markerName || cfg.name
-        };
-    });
-
-    const first = samples[0];
-    const last = samples[samples.length - 1];
-    pins.unshift({ x: first.x, y: first.y, e: first.e, icon: '▶', label: 'Start', small: true });
-    pins.push({ x: last.x, y: last.y, e: last.e, icon: '■', label: 'Eind', small: true });
-
-    const width = (maxLon - minLon) * mPerLon;
-    const height = (maxLat - minLat) * mPerLat;
-
-    v3d.samples = samples;
     v3d.segments = segments;
-    v3d.pins = pins;
-    v3d.origin = { lat0, lon0, mPerLat, mPerLon };
-    v3d.groundEle = groundEle;
-    v3d.extent = { x: width, y: height };
-    v3d.span = Math.max(300, width, height);
-    v3d.midE = (minEle + maxEle) / 2 - groundEle;
-
-    // Een overdrijving die het reliëf laat zien zonder er een karikatuur van
-    // te maken: het hoogteverschil wordt ongeveer een zevende van de breedte.
-    const natural = Math.round(((v3d.span * 0.14) / range) * 2) / 2;
-    v3d.home = {
-        az: v3dBestAzimuth(samples),
-        pitch: 0.42,
-        dist: v3d.span * 1.45,
-        exaggeration: Math.min(20, Math.max(1, natural || 1))
-    };
-
-    if (!keepCamera) v3dResetCamera();
-    return true;
+    return { type: 'FeatureCollection', features };
 }
 
-/**
- * Een beginhoek haaks op de hoofdrichting van de route: anders kijk je in de
- * lengte en valt het hele profiel in elkaar. De camera komt aan de zuidkant
- * te staan, zodat het noorden bovenaan ligt zoals op de kaart.
- */
-function v3dBestAzimuth(samples) {
-    let mx = 0, my = 0;
-    for (const s of samples) { mx += s.x; my += s.y; }
-    mx /= samples.length;
-    my /= samples.length;
+function v3dBounds() {
+    let west = Infinity, south = Infinity, east = -Infinity, north = -Infinity;
+    for (const p of gpxData) {
+        if (p.lon < west) west = p.lon;
+        if (p.lon > east) east = p.lon;
+        if (p.lat < south) south = p.lat;
+        if (p.lat > north) north = p.lat;
+    }
+    return isFinite(west) ? [[west, south], [east, north]] : null;
+}
 
-    let xx = 0, xy = 0, yy = 0;
-    for (const s of samples) {
-        const dx = s.x - mx, dy = s.y - my;
-        xx += dx * dx; xy += dx * dy; yy += dy * dy;
+/** Peiling van begin naar eind, zodat de camera langs de route kijkt. */
+function v3dBearing() {
+    const a = gpxData[0];
+    const b = gpxData[gpxData.length - 1];
+    if (!a || !b) return 0;
+
+    const r = Math.PI / 180;
+    const y = Math.sin((b.lon - a.lon) * r) * Math.cos(b.lat * r);
+    const x = Math.cos(a.lat * r) * Math.sin(b.lat * r) -
+        Math.sin(a.lat * r) * Math.cos(b.lat * r) * Math.cos((b.lon - a.lon) * r);
+    return Math.atan2(y, x) / r;
+}
+
+/* ---------- Punten op de kaart ---------- */
+
+function v3dClearMarkers() {
+    v3d.markers.forEach(marker => marker.remove());
+    v3d.markers = [];
+}
+
+function v3dEndElement(kind) {
+    const el = document.createElement('div');
+    el.className = `v3d-end ${kind}`;
+    el.title = kind === 'start' ? 'Start' : 'Eind';
+    return el;
+}
+
+function v3dAddMarkers() {
+    v3dClearMarkers();
+    if (!v3d.map || gpxData.length < 2) return;
+
+    for (const marker of splitMarkers) {
+        const point = gpxData[marker.pointIndex];
+        if (!point) continue;
+
+        const cfg = markerTypes[marker.markerType] || markerTypes.split;
+        const el = document.createElement('div');
+        el.className = 'v3d-pin';
+        el.textContent = cfg.icon;
+        el.title = marker.markerName || cfg.name;
+
+        v3d.markers.push(new maplibregl.Marker({ element: el, anchor: 'bottom' })
+            .setLngLat([point.lon, point.lat])
+            .addTo(v3d.map));
     }
 
-    const angle = 0.5 * Math.atan2(2 * xy, xx - yy);     // hoofdrichting van de route
-    let ux = Math.sin(angle), uy = -Math.cos(angle);     // haaks erop
-    if (uy > 0) { ux = -ux; uy = -uy; }                  // liefst vanuit het zuiden
-
-    // Een kwartslag erbij: recht van opzij is een plat profiel, schuin erop
-    // zie je de bochten én de hoogte.
-    return Math.atan2(ux, uy) + 0.45;
+    const first = gpxData[0];
+    const last = gpxData[gpxData.length - 1];
+    v3d.markers.push(new maplibregl.Marker({ element: v3dEndElement('start') })
+        .setLngLat([first.lon, first.lat]).addTo(v3d.map));
+    v3d.markers.push(new maplibregl.Marker({ element: v3dEndElement('finish') })
+        .setLngLat([last.lon, last.lat]).addTo(v3d.map));
 }
 
-/** Het stuk canvas waar geen kop of bedieningskaart overheen ligt. */
-function v3dFreeArea() {
-    const top = 56;
-    let bottom = v3d.height;
-
-    // Op een smal scherm staan de kaartjes onder elkaar over de volle breedte
-    if (v3d.width <= 700) {
-        const bar = document.querySelector('.view3d-bottom');
-        const height = bar ? bar.getBoundingClientRect().height : 0;
-        bottom -= Math.min(height, v3d.height * 0.5);
-    }
-
-    return { top, bottom, middle: (top + bottom) / 2, height: Math.max(80, bottom - top) };
-}
-
-/**
- * Camera zo leggen dat de hele route in beeld past. De projectie is niet
- * lineair, dus we meten en sturen een paar keer bij; de laatste rondes
- * verschuiven alleen nog, zodat het midden ook echt het midden is.
- */
-function v3dFitCamera(margin = 0.86, onlySegment = null) {
-    const pool = onlySegment == null ? v3d.samples : v3d.samples.filter(s => s.seg === onlySegment);
-    if (!v3d.width || !v3d.height || pool.length < 2) return;
-
-    const area = v3dFreeArea();
-
-    // De camera kijkt naar het zwaartepunt van de route; wat dan nog scheef
-    // staat zetten we recht met een verschuiving in beeldpunten. Dat is exact,
-    // waar schuiven over de grond met de hoek mee steeds iets mist.
-    v3d.offset = { x: 0, y: 0 };
-    let mx = 0, my = 0;
-    for (const s of pool) { mx += s.x; my += s.y; }
-    v3d.camera.panX = mx / pool.length;
-    v3d.camera.panY = my / pool.length;
-
-    const measure = () => {
-        const view = v3dView();
-        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, seen = 0;
-
-        for (const s of pool) {
-            const p = v3dProject(view, s.x, s.y, s.e * v3d.exaggeration);
-            if (!p) continue;
-            seen++;
-            if (p.x < minX) minX = p.x;
-            if (p.x > maxX) maxX = p.x;
-            if (p.y < minY) minY = p.y;
-            if (p.y > maxY) maxY = p.y;
-        }
-        return seen < 2 ? null : { minX, maxX, minY, maxY };
-    };
-
-    for (let pass = 0; pass < 5; pass++) {
-        const box = measure();
-        if (!box) { v3dZoom(1.6); continue; }
-
-        v3d.offset.x += v3d.width / 2 - (box.minX + box.maxX) / 2;
-        v3d.offset.y += area.middle - (box.minY + box.maxY) / 2;
-
-        if (pass === 4) break;       // laatste ronde alleen nog rechtzetten
-        v3dZoom(Math.max(0.2, Math.min(5, Math.max(
-            (box.maxX - box.minX) / (v3d.width * margin),
-            (box.maxY - box.minY) / (area.height * margin)
-        ))));
-    }
-}
-
-function v3dResetCamera() {
-    const home = v3d.home;
-    if (!home) return;
-
-    v3d.camera = { az: home.az, pitch: home.pitch, dist: home.dist, panX: 0, panY: 0 };
-    v3d.offset = { x: 0, y: 0 };
-    v3d.exaggeration = home.exaggeration;
-    v3dSyncExag();
-    v3dFitCamera();
-}
-
-function v3dSyncExag() {
-    const input = $('view3dExag');
-    if (!input) return;
-
-    input.value = String(v3d.exaggeration);
-    $('view3dExagOut').textContent = `×${nf(v3d.exaggeration, v3d.exaggeration % 1 ? 1 : 0)}`;
-}
-
-/* ---------- Camera en projectie ---------- */
-
-function v3dView() {
-    const cam = v3d.camera;
-    const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
-    const ca = Math.cos(cam.az), sa = Math.sin(cam.az);
-
-    const dir = { x: cp * sa, y: cp * ca, z: sp };       // van het doel naar de camera
-    const target = { x: cam.panX, y: cam.panY, z: v3d.midE * v3d.exaggeration };
-    const eye = {
-        x: target.x + dir.x * cam.dist,
-        y: target.y + dir.y * cam.dist,
-        z: target.z + dir.z * cam.dist
-    };
-
-    const f = { x: -dir.x, y: -dir.y, z: -dir.z };       // kijkrichting
-    const rl = Math.hypot(f.x, f.y) || 1;
-    const right = { x: f.y / rl, y: -f.x / rl, z: 0 };
-    const up = {
-        x: right.y * f.z - right.z * f.y,
-        y: right.z * f.x - right.x * f.z,
-        z: right.x * f.y - right.y * f.x
-    };
-
-    return { eye, f, right, up, focal: (v3d.height / 2) / Math.tan(V3D_FOV / 2), far: cam.dist * 2.6 };
-}
-
-function v3dProject(view, x, y, z) {
-    const vx = x - view.eye.x, vy = y - view.eye.y, vz = z - view.eye.z;
-    const depth = vx * view.f.x + vy * view.f.y + vz * view.f.z;
-    if (depth < V3D_NEAR) return null;
-
-    const k = view.focal / depth;
-    return {
-        x: v3d.width / 2 + v3d.offset.x + (vx * view.right.x + vy * view.right.y + vz * view.right.z) * k,
-        y: v3d.height / 2 + v3d.offset.y - (vx * view.up.x + vy * view.up.y + vz * view.up.z) * k,
-        depth
-    };
-}
-
-/* ---------- Tekenen ---------- */
-
-function schedule3DRender() {
-    if (!v3d.open || v3d.frame) return;
-    v3d.frame = requestAnimationFrame(render3D);
-}
-
-function render3D() {
-    v3d.frame = 0;
-    const ctx = v3d.ctx;
-    if (!ctx) return;
-
-    const w = v3d.width, h = v3d.height;
-    const fog = v3dRgb(cssVar('--bg'));
-    const high = v3dRgb(cssVar('--surface-2'));
-    const line = v3dRgb(cssVar('--border-strong'));
-
-    ctx.setTransform(v3d.dpr, 0, 0, v3d.dpr, 0, 0);
-    ctx.lineJoin = 'round';
-    ctx.lineCap = 'butt';
-
-    const sky = ctx.createLinearGradient(0, 0, 0, h);
-    sky.addColorStop(0, v3dCss(v3dMix(high, fog, 0.1)));
-    sky.addColorStop(1, v3dCss(fog));
-    ctx.fillStyle = sky;
-    ctx.fillRect(0, 0, w, h);
-
-    if (v3d.samples.length < 2) return;
-
-    const view = v3dView();
-    const exag = v3d.exaggeration;
-    let note;
-
-    if (terrain.on && terrainValid()) {
-        v3dDrawTerrainScene(ctx, view, exag, fog);
-        v3d.screenBase = null;
-        note = `hoogtemodel · zoom ${terrain.zoom} · ${terrain.tiles} tegels`;
-    } else {
-        note = v3dDrawRibbon(ctx, view, exag, fog, line);
-    }
-
-    v3dDrawPins(ctx, view, exag, line, fog);
-    v3dDrawHover(ctx, v3d.screen, v3d.screenBase);
-    if (v3d.hover != null) v3dUpdateTip();   // het venstertje blijft aan zijn punt hangen
-
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'alphabetic';
-    ctx.font = '11px system-ui, sans-serif';
-    ctx.fillStyle = cssVar('--text-muted');
-    ctx.fillText(note, 16, 68);
-}
-
-/**
- * De route als een staand lint boven een vlakke bodem. Dit is de weergave
- * zonder terrein: dan is er niets om de hoogte aan af te meten, dus zetten
- * we er een raster onder.
- */
-function v3dDrawRibbon(ctx, view, exag, fog, line) {
-    const samples = v3d.samples;
-    const white = { r: 255, g: 255, b: 255 };
-
-    /* Bodemraster, zodat je ziet hoe ver alles uit elkaar ligt */
-    const steps = [50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000];
-    const grid = steps.find(s => v3d.span / s <= 12) || 100000;
-    const halfX = Math.max(v3d.extent.x, v3d.span * 0.4) * 0.58;
-    const halfY = Math.max(v3d.extent.y, v3d.span * 0.4) * 0.58;
-
-    ctx.strokeStyle = v3dCss(v3dMix(line, fog, 0.5));
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    for (let x = Math.ceil(-halfX / grid) * grid; x <= halfX; x += grid) {
-        const a = v3dProject(view, x, -halfY, 0);
-        const b = v3dProject(view, x, halfY, 0);
-        if (a && b) { ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); }
-    }
-    for (let y = Math.ceil(-halfY / grid) * grid; y <= halfY; y += grid) {
-        const a = v3dProject(view, -halfX, y, 0);
-        const b = v3dProject(view, halfX, y, 0);
-        if (a && b) { ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); }
-    }
-    ctx.stroke();
-
-    /* Schaduw van de route op de grond: het plattegrondlijntje */
-    ctx.strokeStyle = v3dCss(v3dMix(line, fog, 0.1));
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    let pen = false;
-    for (let i = 0; i < samples.length; i++) {
-        const p = v3dProject(view, samples[i].x, samples[i].y, 0);
-        if (!p) { pen = false; continue; }
-        if (!pen || samples[i].brk) { ctx.moveTo(p.x, p.y); pen = true; }
-        else ctx.lineTo(p.x, p.y);
-    }
-    ctx.stroke();
-
-    /* Het lint zelf: per stukje een staand vlak, van ver naar dichtbij */
-    const top = new Array(samples.length);
-    const base = new Array(samples.length);
-    for (let i = 0; i < samples.length; i++) {
-        top[i] = v3dProject(view, samples[i].x, samples[i].y, samples[i].e * exag);
-        base[i] = v3dProject(view, samples[i].x, samples[i].y, 0);
-    }
-    v3d.screen = top;
-    v3d.screenBase = base;
-
-    const quads = [];
-    for (let i = 0; i < samples.length - 1; i++) {
-        if (samples[i + 1].brk) continue;
-        if (!top[i] || !top[i + 1] || !base[i] || !base[i + 1]) continue;
-        quads.push({ i, depth: (top[i].depth + top[i + 1].depth) * 0.5 });
-    }
-    quads.sort((a, b) => b.depth - a.depth);
-
-    const colors = v3d.segments.map(s => v3dRgb(s.color));
-
-    for (const quad of quads) {
-        const i = quad.i;
-        const a = samples[i], b = samples[i + 1];
-
-        // Normaal van het vlak, altijd naar de camera gedraaid
-        let nx = b.y - a.y, ny = a.x - b.x;
-        const nl = Math.hypot(nx, ny) || 1;
-        nx /= nl; ny /= nl;
-        if (nx * (view.eye.x - a.x) + ny * (view.eye.y - a.y) < 0) { nx = -nx; ny = -ny; }
-
-        const lambert = Math.max(0, nx * V3D_LIGHT.x + ny * V3D_LIGHT.y);
-        // Om en om iets donkerder: twee dagen met dezelfde zwaarte krijgen
-        // dezelfde kleur, en dan zie je de overgang anders niet liggen.
-        const shade = (0.52 + 0.48 * lambert) * (a.seg % 2 ? 0.86 : 1);
-        const haze = Math.min(0.55, (quad.depth / view.far) * 0.6);
-
-        const rgb = colors[a.seg] || colors[0];
-        const wall = v3dCss(v3dMix({ r: rgb.r * shade, g: rgb.g * shade, b: rgb.b * shade }, fog, haze));
-
-        ctx.beginPath();
-        ctx.moveTo(top[i].x, top[i].y);
-        ctx.lineTo(top[i + 1].x, top[i + 1].y);
-        ctx.lineTo(base[i + 1].x, base[i + 1].y);
-        ctx.lineTo(base[i].x, base[i].y);
-        ctx.closePath();
-        ctx.fillStyle = wall;
-        ctx.fill();
-        ctx.strokeStyle = wall;      // naden tussen twee vlakken dichtstrijken
-        ctx.lineWidth = 1;
-        ctx.stroke();
-
-        // De route zelf, als rand bovenop het lint
-        ctx.beginPath();
-        ctx.moveTo(top[i].x, top[i].y);
-        ctx.lineTo(top[i + 1].x, top[i + 1].y);
-        ctx.strokeStyle = v3dCss(v3dMix(v3dMix(rgb, white, 0.2), fog, haze * 0.6));
-        ctx.lineWidth = 3;
-        ctx.lineCap = 'round';
-        ctx.stroke();
-        ctx.lineCap = 'butt';
-
-        // Streep op de dagovergang
-        if (b.seg !== a.seg) {
-            ctx.beginPath();
-            ctx.moveTo(base[i + 1].x, base[i + 1].y);
-            ctx.lineTo(top[i + 1].x, top[i + 1].y);
-            ctx.strokeStyle = v3dCss(v3dMix(v3dRgb(cssVar('--surface')), fog, 0.2));
-            ctx.lineWidth = 1.5;
-            ctx.stroke();
-        }
-    }
-
-    return `raster ${grid >= 1000 ? nf(grid / 1000, grid % 1000 ? 1 : 0) + ' km' : grid + ' m'}`;
-}
-
-function v3dDrawPins(ctx, view, exag, line, fog) {
-    const surface = cssVar('--surface');
-    const text = cssVar('--text');
-    const muted = cssVar('--text-muted');
-
-    const placed = v3d.pins
-        .map(pin => ({ pin, p: v3dProject(view, pin.x, pin.y, pin.e * exag) }))
-        .filter(item => item.p)
-        .sort((a, b) => b.p.depth - a.p.depth);
-
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-
-    for (const item of placed) {
-        const pin = item.pin;
-        const p = item.p;
-        const radius = pin.small ? 7 : 11;
-        const stem = pin.small ? 9 : 17;
-        const cy = p.y - stem - radius;
-
-        ctx.beginPath();
-        ctx.moveTo(p.x, p.y);
-        ctx.lineTo(p.x, p.y - stem);
-        ctx.strokeStyle = muted;
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.arc(p.x, cy, radius, 0, Math.PI * 2);
-        ctx.fillStyle = surface;
-        ctx.fill();
-        ctx.strokeStyle = v3dCss(line);
-        ctx.lineWidth = 1.2;
-        ctx.stroke();
-
-        ctx.fillStyle = pin.small ? muted : text;
-        ctx.font = `${pin.small ? 8 : 12}px system-ui, "Segoe UI Emoji", sans-serif`;
-        ctx.fillText(pin.icon, p.x, cy + 0.5);
-
-        if (!pin.small) {
-            ctx.font = '11px system-ui, sans-serif';
-            const width = ctx.measureText(pin.label).width + 12;
-            const ly = cy - radius - 11;
-
-            ctx.beginPath();
-            if (ctx.roundRect) ctx.roundRect(p.x - width / 2, ly - 8, width, 16, 8);
-            else ctx.rect(p.x - width / 2, ly - 8, width, 16);
-            ctx.fillStyle = v3dCss(v3dMix(v3dRgb(surface), fog, 0.15));
-            ctx.fill();
-            ctx.strokeStyle = v3dCss(line);
-            ctx.lineWidth = 1;
-            ctx.stroke();
-
-            ctx.fillStyle = text;
-            ctx.fillText(pin.label, p.x, ly + 0.5);
-        }
-    }
-}
-
-function v3dDrawHover(ctx, top, base) {
-    const index = v3d.hover;
-    if (index == null || !top[index]) return;
-
-    const p = top[index];
-    const foot = base ? base[index] : null;
-    const accent = cssVar('--accent');
-
-    if (foot) {
-        ctx.save();
-        ctx.setLineDash([3, 3]);
-        ctx.strokeStyle = accent;
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        ctx.moveTo(foot.x, foot.y);
-        ctx.lineTo(p.x, p.y);
-        ctx.stroke();
-        ctx.restore();
-    }
-
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, 5, 0, Math.PI * 2);
-    ctx.fillStyle = accent;
-    ctx.fill();
-    ctx.strokeStyle = cssVar('--surface');
-    ctx.lineWidth = 2;
-    ctx.stroke();
-}
-
-/* ---------- Aanwijzen ---------- */
-
-function v3dPick(x, y) {
-    let best = null;
-    let bestDistance = 26 * 26;
-
-    for (let i = 0; i < v3d.screen.length; i++) {
-        const p = v3d.screen[i];
-        if (!p) continue;
-        const dx = p.x - x, dy = p.y - y;
-        const d = dx * dx + dy * dy;
-        if (d < bestDistance) { bestDistance = d; best = i; }
-    }
-    return best;
-}
-
-function v3dUpdateTip() {
-    const tip = $('view3dTip');
-    const index = v3d.hover;
-    const point = index == null ? null : v3d.screen[index];
-
-    if (!point) { tip.hidden = true; return; }
-
-    const sample = v3d.samples[index];
-    const segment = v3d.segments[sample.seg];
-
-    tip.textContent = '';
-    const strong = document.createElement('strong');
-    strong.textContent = `${nf(sample.ele, 0)} m`;
-    const meta = document.createElement('span');
-    meta.className = 'tip-meta';
-    meta.textContent = ` · ${nf(sample.km)} km${segment ? ' · ' + segment.label : ''}`;
-
-    tip.append(strong, meta);
-    tip.style.left = `${point.x}px`;
-    tip.style.top = `${point.y}px`;
-    tip.hidden = false;
-}
-
-/* ---------- Bediening ---------- */
-
-function v3dZoom(factor) {
-    v3d.camera.dist = Math.min(v3d.span * 6, Math.max(v3d.span * 0.1, v3d.camera.dist * factor));
-}
-
-function v3dPan(dx, dy) {
-    const view = v3dView();
-    const scale = v3d.camera.dist / view.focal;
-    const fl = Math.hypot(view.f.x, view.f.y) || 1;
-    const forward = { x: view.f.x / fl, y: view.f.y / fl };
-    const lean = Math.max(0.25, Math.sin(v3d.camera.pitch));
-
-    v3d.camera.panX += (-view.right.x * dx + forward.x * dy / lean) * scale;
-    v3d.camera.panY += (-view.right.y * dx + forward.y * dy / lean) * scale;
-}
-
-function v3dPointerDown(e) {
-    try { v3d.canvas.setPointerCapture(e.pointerId); } catch (error) { /* niet elke browser wil dat */ }
-    v3d.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-
-    if (v3d.pointers.size === 2) {
-        const two = Array.from(v3d.pointers.values());
-        v3d.pinch = Math.hypot(two[0].x - two[1].x, two[0].y - two[1].y);
-        v3d.drag = 'pinch';
-    } else {
-        // Links en rechts draaien allebei; schuiven met Shift of de middelste knop
-        v3d.drag = (e.button === 1 || e.shiftKey) ? 'pan' : 'orbit';
-    }
-
-    $('view3d').classList.add('dragging');
-    if (v3d.hover != null) { v3d.hover = null; v3dUpdateTip(); schedule3DRender(); }
-    e.preventDefault();
-}
-
-function v3dPointerMove(e) {
-    const previous = v3d.pointers.get(e.pointerId);
-
-    if (!previous) {
-        if (v3d.drag || e.pointerType === 'touch') return;
-        const rect = v3d.canvas.getBoundingClientRect();
-        const index = v3dPick(e.clientX - rect.left, e.clientY - rect.top);
-        if (index !== v3d.hover) { v3d.hover = index; v3dUpdateTip(); schedule3DRender(); }
-        return;
-    }
-
-    const dx = e.clientX - previous.x;
-    const dy = e.clientY - previous.y;
-    previous.x = e.clientX;
-    previous.y = e.clientY;
-
-    if (v3d.drag === 'pinch' && v3d.pointers.size === 2) {
-        const two = Array.from(v3d.pointers.values());
-        const distance = Math.hypot(two[0].x - two[1].x, two[0].y - two[1].y);
-        if (v3d.pinch > 0 && distance > 0) v3dZoom(v3d.pinch / distance);
-        v3d.pinch = distance;
-    } else if (v3d.drag === 'pan') {
-        v3dPan(dx, dy);
-    } else {
-        v3d.camera.az -= dx * 0.006;
-        v3d.camera.pitch = Math.min(1.45, Math.max(0.05, v3d.camera.pitch + dy * 0.005));
-    }
-
-    schedule3DRender();
-}
-
-function v3dPointerUp(e) {
-    v3d.pointers.delete(e.pointerId);
-    try {
-        if (v3d.canvas.hasPointerCapture(e.pointerId)) v3d.canvas.releasePointerCapture(e.pointerId);
-    } catch (error) { /* al losgelaten */ }
-
-    if (v3d.pointers.size === 1) { v3d.drag = 'orbit'; v3d.pinch = 0; }
-    else if (v3d.pointers.size === 0) {
-        v3d.drag = null;
-        $('view3d').classList.remove('dragging');
-    }
-}
-
-function v3dWheel(e) {
-    e.preventDefault();
-    const amount = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
-    v3dZoom(Math.exp(amount * 0.0012));
-    schedule3DRender();
-}
-
-/* ---------- Venster openen en sluiten ---------- */
+/* ---------- Legende ---------- */
 
 function v3dBuildLegend() {
     const host = $('view3dLegend');
     host.textContent = '';
 
-    v3d.segments.forEach((segment, index) => {
+    v3d.segments.forEach((segment) => {
         const row = document.createElement('button');
         row.type = 'button';
         row.className = 'view3d-legend-row';
@@ -3040,53 +2545,200 @@ function v3dBuildLegend() {
         meta.textContent = `${nf(segment.km)} km · ${nf(segment.gain, 0)} hm`;
 
         row.append(swatch, name, meta);
-        row.addEventListener('click', () => v3dFocusSegment(index));
+        row.addEventListener('click', () => {
+            if (!v3d.map || !segment.bounds) return;
+            // Gekanteld schuift een inkadering naar de bovenrand, want de
+            // camera kijkt van de kijker weg; extra ruimte bovenaan duwt de
+            // dag terug naar het midden.
+            v3d.map.fitBounds(segment.bounds, {
+                padding: { top: Math.round(v3d.map.getCanvas().clientHeight * 0.3), bottom: 70, left: 60, right: 60 },
+                maxZoom: 15,
+                duration: 800
+            });
+        });
         host.appendChild(row);
     });
 
     host.hidden = v3d.segments.length === 0;
 }
 
-function v3dFocusSegment(index) {
-    v3dFitCamera(0.78, index);
-    schedule3DRender();
+/* ---------- Afstand tot elk punt, voor het leesvenstertje ---------- */
+
+function v3dCumulative() {
+    if (v3d.source === gpxData && v3d.cumulative) return v3d.cumulative;
+
+    const cumulative = new Array(gpxData.length).fill(0);
+    for (let i = 1; i < gpxData.length; i++) {
+        cumulative[i] = cumulative[i - 1] + (gpxData[i].brk ? 0 : calculateDistance(gpxData[i - 1], gpxData[i]));
+    }
+    v3d.cumulative = cumulative;
+    return cumulative;
 }
 
-function v3dResize() {
-    if (!v3d.open || !v3d.canvas) return;
+/* ---------- Opbouwen en bijwerken ---------- */
 
-    const rect = v3d.canvas.getBoundingClientRect();
-    v3d.dpr = Math.min(2, window.devicePixelRatio || 1);
-    v3d.width = Math.max(1, rect.width);
-    v3d.height = Math.max(1, rect.height);
-    v3d.canvas.width = Math.round(v3d.width * v3d.dpr);
-    v3d.canvas.height = Math.round(v3d.height * v3d.dpr);
-
-    render3D();
+function v3dApplyTerrain() {
+    if (!v3d.map || !v3d.loaded) return;
+    v3d.map.setTerrain({ source: 'dem', exaggeration: v3d.exaggeration });
 }
+
+function v3dSyncExag() {
+    const input = $('view3dExag');
+    if (!input) return;
+
+    input.value = String(v3d.exaggeration);
+    $('view3dExagOut').textContent = `×${nf(v3d.exaggeration, v3d.exaggeration % 1 ? 1 : 0)}`;
+}
+
+/** De route opnieuw op de kaart zetten; de camera blijft staan. */
+function v3dUpdateRoute() {
+    if (!v3d.map || !v3d.loaded) return;
+
+    const source = v3d.map.getSource('route');
+    if (source) source.setData(v3dRouteData());
+
+    v3d.source = gpxData;
+    v3dAddMarkers();
+    v3dBuildLegend();
+}
+
+/** Camera terug naar de beginstand: hele route in beeld, gekanteld. */
+function v3dHomeView() {
+    if (!v3d.map) return;
+    const bounds = v3dBounds();
+    if (!bounds) return;
+
+    v3d.map.fitBounds(bounds, { padding: 60, bearing: 0, pitch: 0, duration: 0 });
+    v3dWhenIdle(3000).then(() => {
+        if (!v3d.open || !v3d.map) return;
+        v3d.map.easeTo({
+            pitch: V3D_PITCH,
+            bearing: v3dBearing(),
+            // Kantelen duwt het verre eind van de route uit beeld, dus
+            // gaan we een stapje terug in plaats van dichterbij
+            zoom: v3d.map.getZoom() - 0.35,
+            duration: 900
+        });
+    });
+}
+
+/**
+ * Wachten tot de kaart klaar is met laden, of hoogstens zo lang. MapLibre
+ * negeert hoogtes die tijdens een beweging binnenkomen; begin je te vroeg,
+ * dan eindigt de camera ín de berg en zie je een lege kaart.
+ */
+function v3dWhenIdle(ms) {
+    return new Promise(resolve => {
+        if (!v3d.map) { resolve(); return; }
+        const done = () => { clearTimeout(timer); v3d.map.off('idle', done); resolve(); };
+        const timer = setTimeout(done, ms);
+        v3d.map.once('idle', done);
+    });
+}
+
+function v3dCreateMap() {
+    v3dAddProtocol();
+
+    v3d.map = new maplibregl.Map({
+        container: $('view3dMap'),
+        style: v3dStyle(),
+        bounds: v3dBounds(),
+        fitBoundsOptions: { padding: 60 },
+        maxPitch: 75,
+        attributionControl: { compact: true }
+    });
+
+    v3d.map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
+
+    v3d.map.on('load', () => {
+        v3d.loaded = true;
+
+        v3d.map.addSource('route', { type: 'geojson', data: v3dRouteData() });
+
+        const round = { 'line-join': 'round', 'line-cap': 'round' };
+        v3d.map.addLayer({
+            id: 'route-schaduw', type: 'line', source: 'route', layout: round,
+            paint: { 'line-color': '#111827', 'line-width': 12, 'line-opacity': 0.3, 'line-blur': 3 }
+        });
+        v3d.map.addLayer({
+            id: 'route-rand', type: 'line', source: 'route', layout: round,
+            paint: { 'line-color': '#ffffff', 'line-width': 8 }
+        });
+        v3d.map.addLayer({
+            id: 'route-lijn', type: 'line', source: 'route', layout: round,
+            paint: { 'line-color': ['coalesce', ['get', 'color'], '#2563eb'], 'line-width': 4.5 }
+        });
+
+        v3d.source = gpxData;
+        v3dAddMarkers();
+        v3dBuildLegend();
+        v3dApplyTerrain();
+        v3dHomeView();
+
+        v3d.map.on('mousemove', 'route-lijn', v3dShowReadout);
+        v3d.map.on('mouseleave', 'route-lijn', v3dHideReadout);
+    });
+
+    v3d.map.on('error', (e) => {
+        // Eén tegel die niet komt is geen ramp; dat meldt MapLibre zelf al.
+        console.warn('3D-weergave:', e && e.error ? e.error.message : e);
+    });
+}
+
+/* ---------- Hoogte aanwijzen ---------- */
+
+function v3dShowReadout(e) {
+    if (!v3d.map) return;
+
+    const { index } = findClosestPointIndex({ lat: e.lngLat.lat, lng: e.lngLat.lng });
+    const point = gpxData[index];
+    if (!point) return;
+
+    const ele = trackSmoothed()[index];
+    const km = v3dCumulative()[index];
+    const feature = e.features && e.features[0];
+    const label = feature && feature.properties ? feature.properties.label : '';
+
+    const text = `<strong>${nf(ele, 0)} m</strong> · ${nf(km)} km${label ? ' · ' + label : ''}`;
+
+    if (!v3d.popup) {
+        v3d.popup = new maplibregl.Popup({
+            closeButton: false, closeOnClick: false, className: 'v3d-readout', offset: 12
+        });
+    }
+    v3d.popup.setLngLat([point.lon, point.lat]).setHTML(text).addTo(v3d.map);
+    v3d.map.getCanvas().style.cursor = 'crosshair';
+}
+
+function v3dHideReadout() {
+    if (v3d.popup) v3d.popup.remove();
+    if (v3d.map) v3d.map.getCanvas().style.cursor = '';
+}
+
+/* ---------- Venster openen en sluiten ---------- */
 
 function open3DView() {
     if (gpxData.length < 2) { toast('Open eerst een route.', 'warn'); return; }
 
-    v3d.canvas = $('view3dCanvas');
-    v3d.ctx = v3d.canvas.getContext('2d');
-    if (!v3d.ctx) { toast('Deze browser kan het 3D-venster niet tekenen.', 'error'); return; }
+    if (typeof maplibregl === 'undefined') {
+        toast('De 3D-kaart kon niet geladen worden. Met verbinding lukt het de eerste keer wel.', 'error');
+        return;
+    }
 
     v3d.open = true;
     $('view3d').hidden = false;
 
-    build3DScene(false);
-    v3dBuildLegend();
-
-    const total = v3d.samples.length ? v3d.samples[v3d.samples.length - 1].km : 0;
+    const total = gpxData.length ? v3dCumulative()[gpxData.length - 1] : 0;
     $('view3dSub').textContent = [trackName, `${nf(total)} km`].filter(Boolean).join(' · ');
+    v3dSyncExag();
 
-    v3dSyncTerrainButton();
-    v3dSetStatus('');
+    if (!v3d.map) {
+        v3dCreateMap();
+    } else {
+        v3d.map.resize();
+        if (v3d.source !== gpxData) { v3dUpdateRoute(); v3dHomeView(); }
+    }
 
-    v3dResize();
-    v3dFitCamera();
-    render3D();
     $('view3dClose').focus();
 }
 
@@ -3094,13 +2746,8 @@ function close3DView() {
     if (!v3d.open) return;
 
     v3d.open = false;
-    v3d.hover = null;
-    v3d.drag = null;
-    v3d.pointers.clear();
-
-    $('view3dTip').hidden = true;
+    v3dHideReadout();
     $('view3d').hidden = true;
-    $('view3d').classList.remove('dragging');
 
     const button = $('view3dBtn');
     if (button && !button.disabled) button.focus();
@@ -3111,632 +2758,24 @@ function toggle3DView() {
     else open3DView();
 }
 
-/** Na een wijziging in de dagen of de instellingen: scène opnieuw, camera blijft. */
+/** Na een wijziging in de dagen of de instellingen. */
 function refresh3DScene() {
     if (!v3d.open) return;
     if (gpxData.length < 2) { close3DView(); return; }
-
-    build3DScene(true);
-    if (terrainValid()) terrainDrapeRoute();   // de steekproefpunten zijn verschoven
-    v3dBuildLegend();
-    v3d.hover = null;
-    v3dUpdateTip();
-    schedule3DRender();
+    v3dUpdateRoute();
 }
 
-/* ============================================================
-   Terreinkaart
-
-   De hoogtes van het landschap rond de route komen van de Terrain Tiles
-   van AWS Open Data, in terrarium-formaat: gewone PNG-tegels waarin de
-   hoogte in de kleur zit (R*256 + G + B/256 - 32768 meter). Geen sleutel
-   nodig, en de server geeft CORS vrij, dus we mogen de pixels uitlezen.
-
-   Opgehaalde tegels gaan ontcijferd en wel in IndexedDB. Een route die je
-   een keer in terrein hebt bekeken, blijft dus ook offline werken.
-   ============================================================ */
-
-const TERRAIN_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium';
-const TERRAIN_TILE_SIZE = 256;
-const TERRAIN_TILE_BUDGET = 30;     // zoveel tegels halen we hoogstens op
-const TERRAIN_MIN_ZOOM = 6;
-const TERRAIN_MAX_ZOOM = 13;
-const TERRAIN_GRID = 120;           // roosterpunten in de langste richting
-const TERRAIN_CREDIT = 'Hoogte: AWS Terrain Tiles (SRTM, EU-DEM)';
-
-let terrain = {
-    on: false,
-    busy: false,
-    ready: false,
-    source: null,          // de gpxData waarvoor dit rooster gemaakt is
-    cols: 0, rows: 0,
-    originX: 0, originY: 0, stepX: 1, stepY: 1,
-    height: null,          // Float32Array, meter boven zeeniveau (NaN = geen data)
-    routeZ: null,          // hoogte waarop de route over het terrein ligt
-    routeCells: null,      // per cel de routestukjes die erin liggen
-    minEle: 0, maxEle: 1,
-    zoom: 0,
-    tiles: 0,
-    px: null, py: null, pd: null, ok: null, cd: null,
-    cells: null, bucket: null, sorted: null,
-    lut: null, lutKey: ''
-};
-
-/* ---------- Tegels ophalen en ontcijferen ---------- */
-
-function terrainTileKey(z, x, y) {
-    return `${z}/${x}/${y}`;
-}
-
-/** Tegel uit de eigen opslag, of anders van het net; teruggegeven als meters. */
-async function terrainTile(z, x, y) {
-    const key = terrainTileKey(z, x, y);
-
-    if (db) {
-        try {
-            const stored = await idbRequest(STORE_TERRAIN, 'readonly', store => store.get(key));
-            if (stored && stored.heights) return new Int16Array(stored.heights);
-        } catch (error) {
-            // niets aan de hand: dan halen we hem gewoon op
-        }
-    }
-
-    const response = await fetch(`${TERRAIN_URL}/${z}/${x}/${y}.png`, { mode: 'cors' });
-    if (!response.ok) throw new Error(`tegel ${key}: ${response.status}`);
-
-    const heights = await terrainDecode(await response.blob());
-
-    if (db) {
-        try {
-            await idbRequest(STORE_TERRAIN, 'readwrite', store =>
-                store.put({ key, heights: heights.buffer, timestamp: Date.now() }));
-        } catch (error) {
-            console.warn('Terreintegel niet bewaard:', error);
-        }
-    }
-    return heights;
-}
-
-/** PNG naar hoogtes in hele meters. */
-async function terrainDecode(blob) {
-    const bitmap = await createImageBitmap(blob);
-    const canvas = document.createElement('canvas');
-    canvas.width = TERRAIN_TILE_SIZE;
-    canvas.height = TERRAIN_TILE_SIZE;
-
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    ctx.drawImage(bitmap, 0, 0, TERRAIN_TILE_SIZE, TERRAIN_TILE_SIZE);
-    if (bitmap.close) bitmap.close();
-
-    const pixels = ctx.getImageData(0, 0, TERRAIN_TILE_SIZE, TERRAIN_TILE_SIZE).data;
-    const heights = new Int16Array(TERRAIN_TILE_SIZE * TERRAIN_TILE_SIZE);
-
-    for (let i = 0, p = 0; i < heights.length; i++, p += 4) {
-        heights[i] = Math.round(pixels[p] * 256 + pixels[p + 1] + pixels[p + 2] / 256 - 32768);
-    }
-    return heights;
-}
-
-/* ---------- Het rooster opbouwen ---------- */
-
-/** Zoomniveau dat genoeg detail geeft zonder onnodig veel tegels. */
-function terrainZoomFor(lat, spacing, west, south, east, north) {
-    const metersPerTile = 40075017 * Math.cos(lat * Math.PI / 180) / TERRAIN_TILE_SIZE;
-    let zoom = Math.round(Math.log2((metersPerTile * 1.5) / Math.max(1, spacing)));
-    zoom = Math.min(TERRAIN_MAX_ZOOM, Math.max(TERRAIN_MIN_ZOOM, zoom));
-
-    while (zoom > TERRAIN_MIN_ZOOM) {
-        const a = latLngToTile(north, west, zoom);
-        const b = latLngToTile(south, east, zoom);
-        if ((b.x - a.x + 1) * (b.y - a.y + 1) <= TERRAIN_TILE_BUDGET) break;
-        zoom--;
-    }
-    return zoom;
-}
-
-async function buildTerrain(onProgress) {
-    const origin = v3d.origin;
-    if (!origin || v3d.samples.length < 2) throw new Error('Er is nog geen route.');
-
-    // Het gebied: de route plus een rand, zodat de bergen ernaast meekomen
-    const margin = Math.max(1500, v3d.span * 0.14);
-    const halfX = v3d.extent.x / 2 + margin;
-    const halfY = v3d.extent.y / 2 + margin;
-
-    const cols = Math.max(16, Math.round(TERRAIN_GRID * Math.min(1, halfX / Math.max(halfX, halfY))));
-    const rows = Math.max(16, Math.round(TERRAIN_GRID * Math.min(1, halfY / Math.max(halfX, halfY))));
-    const stepX = (halfX * 2) / (cols - 1);
-    const stepY = (halfY * 2) / (rows - 1);
-
-    const west = origin.lon0 - halfX / origin.mPerLon;
-    const east = origin.lon0 + halfX / origin.mPerLon;
-    const south = origin.lat0 - halfY / origin.mPerLat;
-    const north = origin.lat0 + halfY / origin.mPerLat;
-
-    const zoom = terrainZoomFor(origin.lat0, Math.min(stepX, stepY), west, south, east, north);
-    const topLeft = latLngToTile(north, west, zoom);
-    const bottomRight = latLngToTile(south, east, zoom);
-
-    const wanted = [];
-    for (let x = topLeft.x; x <= bottomRight.x; x++) {
-        for (let y = topLeft.y; y <= bottomRight.y; y++) wanted.push({ x, y });
-    }
-
-    const loaded = new Map();
-    let done = 0;
-    let failed = 0;
-
-    await runPool(wanted, 4, async (tile) => {
-        try {
-            loaded.set(`${tile.x},${tile.y}`, await terrainTile(zoom, tile.x, tile.y));
-        } catch (error) {
-            failed++;
-        }
-        done++;
-        if (onProgress) onProgress(done, wanted.length);
-    });
-
-    if (loaded.size === 0) throw new Error('Geen enkele hoogtetegel kon opgehaald worden.');
-
-    /* Hoogte op een plek, met bilineaire overgang tussen de pixels */
-    const world = Math.pow(2, zoom) * TERRAIN_TILE_SIZE;
-
-    const pixelHeight = (gx, gy) => {
-        const tx = Math.floor(gx / TERRAIN_TILE_SIZE);
-        const ty = Math.floor(gy / TERRAIN_TILE_SIZE);
-        const tile = loaded.get(`${tx},${ty}`);
-        if (!tile) return NaN;
-        const ix = Math.min(TERRAIN_TILE_SIZE - 1, Math.max(0, gx - tx * TERRAIN_TILE_SIZE));
-        const iy = Math.min(TERRAIN_TILE_SIZE - 1, Math.max(0, gy - ty * TERRAIN_TILE_SIZE));
-        return tile[iy * TERRAIN_TILE_SIZE + ix];
-    };
-
-    const sample = (lon, lat) => {
-        const latRad = Math.max(-85.0511, Math.min(85.0511, lat)) * Math.PI / 180;
-        const gx = ((lon + 180) / 360) * world;
-        const gy = (1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2 * world;
-
-        const x0 = Math.floor(gx), y0 = Math.floor(gy);
-        const fx = gx - x0, fy = gy - y0;
-
-        const h00 = pixelHeight(x0, y0);
-        const h10 = pixelHeight(x0 + 1, y0);
-        const h01 = pixelHeight(x0, y0 + 1);
-        const h11 = pixelHeight(x0 + 1, y0 + 1);
-        if (!isFinite(h00)) return NaN;
-        if (!isFinite(h10) || !isFinite(h01) || !isFinite(h11)) return h00;
-
-        return (h00 * (1 - fx) + h10 * fx) * (1 - fy) + (h01 * (1 - fx) + h11 * fx) * fy;
-    };
-
-    const height = new Float32Array(cols * rows);
-    let minEle = Infinity, maxEle = -Infinity;
-
-    for (let j = 0; j < rows; j++) {
-        const y = -halfY + j * stepY;
-        const lat = origin.lat0 + y / origin.mPerLat;
-        for (let i = 0; i < cols; i++) {
-            const x = -halfX + i * stepX;
-            const h = sample(origin.lon0 + x / origin.mPerLon, lat);
-            height[j * cols + i] = h;
-            if (isFinite(h)) {
-                if (h < minEle) minEle = h;
-                if (h > maxEle) maxEle = h;
-            }
-        }
-    }
-
-    if (!isFinite(minEle)) throw new Error('De hoogtetegels bevatten geen bruikbare data.');
-
-    terrain.cols = cols;
-    terrain.rows = rows;
-    terrain.originX = -halfX;
-    terrain.originY = -halfY;
-    terrain.stepX = stepX;
-    terrain.stepY = stepY;
-    terrain.height = height;
-    terrain.minEle = minEle;
-    terrain.maxEle = Math.max(maxEle, minEle + 1);
-    terrain.zoom = zoom;
-    terrain.tiles = loaded.size;
-    terrain.source = gpxData;
-    terrain.px = terrain.py = terrain.pd = terrain.ok = terrain.cd = null;
-    terrain.cells = terrain.bucket = terrain.sorted = null;
-
-    terrainDrapeRoute();
-    terrain.ready = true;
-
-    return { tiles: loaded.size, failed, zoom };
-}
-
-/** Hoogte van het terrein op een plek in het rooster. */
-function terrainAt(x, y) {
-    const t = terrain;
-    const fx = (x - t.originX) / t.stepX;
-    const fy = (y - t.originY) / t.stepY;
-    const i = Math.floor(fx), j = Math.floor(fy);
-    if (i < 0 || j < 0 || i >= t.cols - 1 || j >= t.rows - 1) return NaN;
-
-    const dx = fx - i, dy = fy - j;
-    const a = t.height[j * t.cols + i];
-    const b = t.height[j * t.cols + i + 1];
-    const c = t.height[(j + 1) * t.cols + i];
-    const d = t.height[(j + 1) * t.cols + i + 1];
-    if (!isFinite(a) || !isFinite(b) || !isFinite(c) || !isFinite(d)) return NaN;
-
-    return (a * (1 - dx) + b * dx) * (1 - dy) + (c * (1 - dx) + d * dx) * dy;
-}
-
-/**
- * De route over het terrein leggen. Het hoogtemodel en de hoogtes in het
- * GPX-bestand lopen makkelijk tientallen meters uiteen; we nemen de hoogste
- * van de twee en tillen de lijn nog een eindje op, zodat ze nooit in een
- * helling verdwijnt. De cijfers in het leesvenstertje blijven die van je GPX.
- */
-function terrainDrapeRoute() {
-    const samples = v3d.samples;
-    const lift = Math.max(10, (terrain.maxEle - terrain.minEle) * 0.006);
-
-    terrain.routeZ = new Float32Array(samples.length);
-    for (let i = 0; i < samples.length; i++) {
-        const ground = terrainAt(samples[i].x, samples[i].y);
-        terrain.routeZ[i] = Math.max(samples[i].ele, isFinite(ground) ? ground : -Infinity) + lift;
-    }
-
-    // Elk routestukje bij de cel waar het middelpunt in valt: zo tekenen we
-    // het mee op het juiste moment, en klopt wat voor en achter een berg ligt.
-    const cells = new Map();
-    for (let i = 0; i < samples.length - 1; i++) {
-        if (samples[i + 1].brk) continue;
-        const mx = (samples[i].x + samples[i + 1].x) / 2;
-        const my = (samples[i].y + samples[i + 1].y) / 2;
-        const ci = Math.floor((mx - terrain.originX) / terrain.stepX);
-        const cj = Math.floor((my - terrain.originY) / terrain.stepY);
-        if (ci < 0 || cj < 0 || ci >= terrain.cols - 1 || cj >= terrain.rows - 1) continue;
-
-        const key = cj * terrain.cols + ci;
-        const list = cells.get(key);
-        if (list) list.push(i); else cells.set(key, [i]);
-    }
-    terrain.routeCells = cells;
-}
-
-/* ---------- Kleuren van het landschap ---------- */
-
-const TERRAIN_RAMP_LIGHT = [
-    { at: 0.00, c: { r: 104, g: 134, b: 97 } },
-    { at: 0.22, c: { r: 140, g: 156, b: 100 } },
-    { at: 0.45, c: { r: 181, g: 164, b: 118 } },
-    { at: 0.66, c: { r: 162, g: 134, b: 108 } },
-    { at: 0.84, c: { r: 150, g: 146, b: 144 } },
-    { at: 1.00, c: { r: 235, g: 236, b: 238 } }
-];
-
-const TERRAIN_RAMP_DARK = [
-    { at: 0.00, c: { r: 38, g: 56, b: 48 } },
-    { at: 0.22, c: { r: 56, g: 68, b: 48 } },
-    { at: 0.45, c: { r: 84, g: 74, b: 55 } },
-    { at: 0.66, c: { r: 92, g: 74, b: 62 } },
-    { at: 0.84, c: { r: 98, g: 98, b: 100 } },
-    { at: 1.00, c: { r: 168, g: 172, b: 178 } }
-];
-
-function terrainColor(t, ramp) {
-    const value = Math.min(1, Math.max(0, t));
-    for (let i = 1; i < ramp.length; i++) {
-        if (value <= ramp[i].at) {
-            const span = ramp[i].at - ramp[i - 1].at || 1;
-            return v3dMix(ramp[i - 1].c, ramp[i].c, (value - ramp[i - 1].at) / span);
-        }
-    }
-    return ramp[ramp.length - 1].c;
-}
-
-/* ---------- Tekenen ---------- */
-
-/* Een cel tekenen kost weinig; er een kleurstring voor bouwen kost meer. We
-   leggen de kleuren daarom in een tabel, op hoogte, schaduw en nevel. */
-const TERRAIN_LUT_H = 48;
-const TERRAIN_LUT_S = 24;
-const TERRAIN_LUT_F = 8;
-
-function terrainPalette(ramp, fog) {
-    const key = `${ramp === TERRAIN_RAMP_DARK ? 'd' : 'l'}|${Math.round(fog.r)},${Math.round(fog.g)},${Math.round(fog.b)}`;
-    if (terrain.lutKey !== key) {
-        terrain.lutKey = key;
-        terrain.lut = new Array(TERRAIN_LUT_H * TERRAIN_LUT_S * TERRAIN_LUT_F);
-    }
-    return terrain.lut;
-}
-
-/**
- * Het landschap en de route in één gang: de cellen gaan van ver naar
- * dichtbij over het doek, en elk routestukje komt mee met de cel waar het
- * in ligt. Daardoor verdwijnt de route netjes achter een bergrug in plaats
- * van er dwars doorheen te lopen - zonder dieptebuffer.
- */
-function v3dDrawTerrainScene(ctx, view, exag, fog) {
-    const t = terrain;
-    const cols = t.cols, rows = t.rows;
-    const count = cols * rows;
-    const stride = v3d.drag ? 2 : 1;        // tijdens het slepen grover, dus vlotter
-
-    if (!t.px || t.px.length !== count) {
-        t.px = new Float32Array(count);
-        t.py = new Float32Array(count);
-        t.pd = new Float32Array(count);
-        t.ok = new Uint8Array(count);
-        t.cd = new Float32Array(count);
-        t.cells = new Int32Array(count);
-        t.bucket = new Int32Array(count);
-        t.sorted = new Int32Array(count);
-    }
-
-    const dark = v3dRgb(cssVar('--text')).r > 128;
-    const ramp = dark ? TERRAIN_RAMP_DARK : TERRAIN_RAMP_LIGHT;
-    const lut = terrainPalette(ramp, fog);
-    const range = t.maxEle - t.minEle;
-    const ground = v3d.groundEle;
-    const px = t.px, py = t.py, pd = t.pd, ok = t.ok, cd = t.cd, height = t.height;
-
-    /* 1. Roosterpunten projecteren */
-    for (let j = 0; j < rows; j += stride) {
-        const rowBase = j * cols;
-        const wy = t.originY + j * t.stepY;
-        for (let i = 0; i < cols; i += stride) {
-            const k = rowBase + i;
-            const h = height[k];
-            if (!isFinite(h)) { ok[k] = 0; continue; }
-
-            const p = v3dProject(view, t.originX + i * t.stepX, wy, (h - ground) * exag);
-            if (!p) { ok[k] = 0; continue; }
-
-            px[k] = p.x; py[k] = p.y; pd[k] = p.depth; ok[k] = 1;
-        }
-    }
-
-    /* 2. Zichtbare cellen verzamelen, met hun diepte */
-    const w = v3d.width, h2 = v3d.height;
-    const cells = t.cells;
-    let found = 0, minD = Infinity, maxD = -Infinity;
-    const step = stride * cols;
-
-    for (let j = 0; j + stride < rows; j += stride) {
-        for (let i = 0; i + stride < cols; i += stride) {
-            const a = j * cols + i;
-            const b = a + stride;
-            const c = a + step + stride;
-            const d = a + step;
-            if (!ok[a] || !ok[b] || !ok[c] || !ok[d]) continue;
-
-            const xa = px[a], xb = px[b], xc = px[c], xd = px[d];
-            if (xa > w && xb > w && xc > w && xd > w) continue;
-            if (xa < 0 && xb < 0 && xc < 0 && xd < 0) continue;
-
-            const ya = py[a], yb = py[b], yc = py[c], yd = py[d];
-            if (ya > h2 && yb > h2 && yc > h2 && yd > h2) continue;
-            if (ya < 0 && yb < 0 && yc < 0 && yd < 0) continue;
-
-            const depth = (pd[a] + pd[c]) * 0.5;
-            cd[a] = depth;
-            if (depth < minD) minD = depth;
-            if (depth > maxD) maxD = depth;
-            cells[found++] = a;
-        }
-    }
-    if (found === 0) return;
-
-    /* 3. Op diepte zetten met emmertjes: een vergelijker kost hier meer dan
-          het tekenen zelf, en binnen een emmer maakt de volgorde niet uit. */
-    const BUCKETS = 512;
-    const scale = maxD > minD ? (BUCKETS - 1) / (maxD - minD) : 0;
-    const counts = new Int32Array(BUCKETS);
-    const bucket = t.bucket;
-
-    for (let n = 0; n < found; n++) {
-        const bi = ((cd[cells[n]] - minD) * scale) | 0;
-        bucket[n] = bi;
-        counts[bi]++;
-    }
-
-    const offsets = new Int32Array(BUCKETS);
-    let running = 0;
-    for (let bi = BUCKETS - 1; bi >= 0; bi--) {     // verste emmer eerst
-        offsets[bi] = running;
-        running += counts[bi];
-    }
-
-    const sorted = t.sorted;
-    for (let n = 0; n < found; n++) sorted[offsets[bucket[n]]++] = cells[n];
-
-    /* 4. De route alvast projecteren, op haar gedrapeerde hoogte */
-    const samples = v3d.samples;
-    const draped = new Array(samples.length);
-    for (let i = 0; i < samples.length; i++) {
-        draped[i] = v3dProject(view, samples[i].x, samples[i].y, (t.routeZ[i] - ground) * exag);
-    }
-    v3d.screen = draped;
-
-    const routeCss = v3d.segments.map(s => v3dCss(v3dRgb(s.color)));
-    const casingCss = v3dCss(v3dMix(v3dRgb(cssVar(dark ? '--surface' : '--text')), fog, 0.45));
-    const far = view.far;
-    const hasRoute = t.routeCells && t.routeCells.size > 0;
-
-    /* 5. Cellen tekenen, met de route erin */
-    for (let n = 0; n < found; n++) {
-        const a = sorted[n];
-        const i = a % cols;
-        const j = (a - i) / cols;
-        const b = a + stride;
-        const c = a + step + stride;
-        const d = a + step;
-
-        const hm = (height[a] + height[c]) * 0.5;
-
-        // Schaduw uit de helling van de cel, met de overdrijving mee
-        const sx = t.stepX * stride, sy = t.stepY * stride;
-        let nx = -(height[b] - height[a]) * exag * sy;
-        let ny = -(height[d] - height[a]) * exag * sx;
-        let nz = sx * sy;
-        const nl = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1;
-
-        const lambert = Math.max(0,
-            (nx * V3D_LIGHT.x * 0.72 + ny * V3D_LIGHT.y * 0.72 + nz * 0.7) / nl);
-
-        let hb = ((hm - t.minEle) / range * (TERRAIN_LUT_H - 1)) | 0;
-        if (hb < 0) hb = 0; else if (hb > TERRAIN_LUT_H - 1) hb = TERRAIN_LUT_H - 1;
-
-        let sb = (lambert * (TERRAIN_LUT_S - 1)) | 0;
-        if (sb < 0) sb = 0; else if (sb > TERRAIN_LUT_S - 1) sb = TERRAIN_LUT_S - 1;
-
-        let fb = (cd[a] / far * 0.55 / 0.6 * (TERRAIN_LUT_F - 1)) | 0;
-        if (fb < 0) fb = 0; else if (fb > TERRAIN_LUT_F - 1) fb = TERRAIN_LUT_F - 1;
-
-        const index = (hb * TERRAIN_LUT_S + sb) * TERRAIN_LUT_F + fb;
-        let fill = lut[index];
-        if (fill === undefined) {
-            const base = terrainColor(hb / (TERRAIN_LUT_H - 1), ramp);
-            const shade = 0.42 + 0.72 * (sb / (TERRAIN_LUT_S - 1));
-            const haze = (fb / (TERRAIN_LUT_F - 1)) * 0.6;
-            fill = v3dCss(v3dMix(
-                { r: base.r * shade, g: base.g * shade, b: base.b * shade }, fog, haze));
-            lut[index] = fill;
-        }
-
-        // Een halve beeldpunt uitzetten: anders blijft er een haarlijn tussen
-        // twee cellen staan, en dat geeft een raster over het hele landschap.
-        const xa = px[a], xb = px[b], xc = px[c], xd = px[d];
-        const ya = py[a], yb = py[b], yc = py[c], yd = py[d];
-        const mx = (xa + xb + xc + xd) * 0.25;
-        const my = (ya + yb + yc + yd) * 0.25;
-        const size = Math.max(Math.abs(xa - xc), Math.abs(ya - yc)) || 1;
-        const k = 1 + 1.6 / size;
-
-        ctx.beginPath();
-        ctx.moveTo(mx + (xa - mx) * k, my + (ya - my) * k);
-        ctx.lineTo(mx + (xb - mx) * k, my + (yb - my) * k);
-        ctx.lineTo(mx + (xc - mx) * k, my + (yc - my) * k);
-        ctx.lineTo(mx + (xd - mx) * k, my + (yd - my) * k);
-        ctx.closePath();
-        ctx.fillStyle = fill;
-        ctx.fill();
-
-        if (!hasRoute) continue;
-
-        /* De routestukjes die in deze cel liggen */
-        for (let dj = 0; dj < stride; dj++) {
-            for (let di = 0; di < stride; di++) {
-                const list = t.routeCells.get((j + dj) * cols + i + di);
-                if (!list) continue;
-
-                for (let m = 0; m < list.length; m++) {
-                    const at = list[m];
-                    const p = draped[at], q = draped[at + 1];
-                    if (!p || !q) continue;
-
-                    ctx.beginPath();
-                    ctx.moveTo(p.x, p.y);
-                    ctx.lineTo(q.x, q.y);
-
-                    // De omlijning krijgt rechte uiteinden en de lijn zelf
-                    // ronde: anders veegt het volgende stukje het ronde
-                    // uiteinde van het vorige weg en wordt de route gestippeld.
-                    ctx.lineCap = 'butt';
-                    ctx.strokeStyle = casingCss;
-                    ctx.lineWidth = 6;
-                    ctx.stroke();
-
-                    ctx.lineCap = 'round';
-                    ctx.strokeStyle = routeCss[samples[at].seg] || routeCss[0];
-                    ctx.lineWidth = 3.4;
-                    ctx.stroke();
-                }
-            }
-        }
-    }
-
-    ctx.lineCap = 'butt';
-}
-
-/* ---------- Aan- en uitzetten ---------- */
-
-function terrainValid() {
-    return terrain.ready && terrain.source === gpxData;
-}
-
-function v3dSetStatus(text) {
-    const status = $('view3dStatus');
-    if (status) status.textContent = text || (terrain.on && terrainValid() ? TERRAIN_CREDIT : '');
-}
-
-function v3dSyncTerrainButton() {
-    const button = $('view3dTerrain');
-    if (!button) return;
-    button.setAttribute('aria-pressed', String(terrain.on && terrainValid()));
-    button.disabled = terrain.busy;
-}
-
-async function toggleTerrain() {
-    if (terrain.busy) return;
-
-    if (terrain.on) {
-        terrain.on = false;
-        v3dSyncTerrainButton();
-        v3dSetStatus('');
-        schedule3DRender();
-        return;
-    }
-
-    if (terrainValid()) {
-        terrain.on = true;
-        v3dSyncTerrainButton();
-        v3dSetStatus('');
-        schedule3DRender();
-        return;
-    }
-
-    terrain.busy = true;
-    v3dSyncTerrainButton();
-    v3dSetStatus('Hoogtekaart ophalen…');
-
-    try {
-        const result = await buildTerrain((done, total) => {
-            v3dSetStatus(`Hoogtekaart ophalen… ${done}/${total}`);
-        });
-
-        terrain.on = true;
-        v3dSetStatus('');
-        schedule3DRender();
-
-        if (result.failed) {
-            toast(`${result.failed} van de ${result.failed + result.tiles} hoogtetegels ontbreken; daar blijft het terrein leeg.`, 'warn');
-        }
-    } catch (error) {
-        terrain.on = false;
-        v3dSetStatus('');
-        const offline = !navigator.onLine;
-        toast(offline
-            ? 'Geen verbinding, en deze streek staat nog niet in je opslag.'
-            : 'De hoogtekaart kon niet opgehaald worden: ' + (error.message || error), 'error');
-    } finally {
-        terrain.busy = false;
-        v3dSyncTerrainButton();
-    }
-}
-
-/** Alle bewaarde terreintegels wissen. */
+/** Alle bewaarde hoogtetegels wissen. */
 async function clearTerrainStore() {
     if (!db) return 0;
+
     const count = await idbRequest(STORE_TERRAIN, 'readonly', store => store.count());
     await idbRequest(STORE_TERRAIN, 'readwrite', store => store.clear());
 
-    terrain.ready = false;
-    terrain.on = false;
-    terrain.source = null;
-    v3dSyncTerrainButton();
-    v3dSetStatus('');
-    if (v3d.open) schedule3DRender();
-
+    if (v3d.map && v3d.loaded) {
+        const source = v3d.map.getSource('dem');
+        if (source && source.reload) source.reload();
+    }
     return count || 0;
 }
 
@@ -3978,29 +3017,16 @@ function wireEvents() {
     $('view3dBtn').addEventListener('click', open3DView);
     $('menuView3d').addEventListener('click', () => { closeMenu(); open3DView(); });
     $('view3dClose').addEventListener('click', close3DView);
-    $('view3dReset').addEventListener('click', () => { v3dResetCamera(); schedule3DRender(); });
-    $('view3dNorth').addEventListener('click', () => { v3d.camera.az = Math.PI; schedule3DRender(); });
-    $('view3dTerrain').addEventListener('click', toggleTerrain);
+    $('view3dReset').addEventListener('click', v3dHomeView);
+    $('view3dNorth').addEventListener('click', () => {
+        if (v3d.map) v3d.map.easeTo({ bearing: 0, duration: 600 });
+    });
     $('view3dExag').addEventListener('input', (e) => {
         v3d.exaggeration = Math.max(1, parseFloat(e.target.value) || 1);
         v3dSyncExag();
-        schedule3DRender();
+        v3dApplyTerrain();
     });
-
-    const canvas3d = $('view3dCanvas');
-    canvas3d.addEventListener('pointerdown', v3dPointerDown);
-    canvas3d.addEventListener('pointermove', v3dPointerMove);
-    canvas3d.addEventListener('pointerup', v3dPointerUp);
-    canvas3d.addEventListener('pointercancel', v3dPointerUp);
-    canvas3d.addEventListener('pointerleave', () => {
-        if (v3d.drag || v3d.hover == null) return;
-        v3d.hover = null;
-        v3dUpdateTip();
-        schedule3DRender();
-    });
-    canvas3d.addEventListener('wheel', v3dWheel, { passive: false });
-    canvas3d.addEventListener('contextmenu', (e) => e.preventDefault());   // rechts slepen draait
-    window.addEventListener('resize', v3dResize);
+    window.addEventListener('resize', () => { if (v3d.open && v3d.map) v3d.map.resize(); });
 
     /* Paneel */
     $('panelToggle').addEventListener('click', () => {

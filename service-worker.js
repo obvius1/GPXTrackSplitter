@@ -5,7 +5,7 @@
    naar de verkeerde plek wijzen.
    ============================================================ */
 
-const CACHE_NAME = 'gpx-splitter-v5';
+const CACHE_NAME = 'gpx-splitter-v6';
 
 const APP_SHELL = [
     './',
@@ -17,7 +17,9 @@ const APP_SHELL = [
     './icons/icon-192.png',
     './icons/icon-512.png',
     'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css',
-    'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'
+    'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js',
+    'https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css',
+    'https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js'
 ];
 
 /* Installeren: elk bestand apart, zodat één kapotte URL niet de hele

@@ -13,7 +13,7 @@ GPX Track Splitter helpt je bij het plannen van meerdaagse tochten:
 - GPX-bestanden laden en op een interactieve kaart tonen
 - De route in dagetappes verdelen, met de hand of automatisch
 - Per etappe afstand, hoogtemeters, equivalente kilometers en stapduur berekenen
-- De route in 3D bekijken, met het landschap eromheen
+- De kaart kantelen over het echte reliëf, met je route eroverheen
 - Rekening houden met je trainingsniveau en rugzakgewicht
 - Overnachtingen en rustpunten markeren (camping, hotel, wildkamperen, ...)
 - Elke dagetappe exporteren als GPX voor je horloge, OsmAnd, Komoot of Garmin
@@ -57,30 +57,25 @@ Opgeslagen gebieden staan met een stippellijn op de kaart. In "Opgeslagen gebied
 > De tegels komen van vrijwilligers van OpenStreetMap. Download alleen het gebied dat je echt nodig hebt - zie de [tile usage policy](https://operations.osmfoundation.org/policies/tiles/).
 
 ### 7. In 3D bekijken
-Met de **3D**-knop (of de toets `3`) klapt de route open als een lint dat met de hoogte meegaat: zo zie je in
-een oogopslag waar de klimmen zitten en hoe steil ze zijn. De dagen houden dezelfde kleur als op de kaart en
-worden met een streep gescheiden; klik een dag in de legende aan om erop in te zoomen.
+Met de **3D**-knop (of de toets `3`) kantelt de kaart over het landschap. Het is dezelfde kaart als op het
+hoofdscherm, maar dan over het echte reliëf gedrapeerd: je ziet in welk dal je loopt, over welke pas je moet en
+wat er links en rechts van het pad ligt. De dagen houden hun kleur uit het paneel; klik een dag in de legende
+aan om erop in te zoomen.
 
-- **Slepen** (links of rechts) draait en kantelt
-- **Scrollen** of knijpen zoomt
-- **Shift + slepen** of de middelste muisknop verschuift
-- **Hoogte** vergroot het reliëf uit; `Beginstand` zet de camera terug
-- Wijs een punt aan en je ziet de hoogte, de afgelegde afstand en de dag
+- **Rechtermuisknop** of `Ctrl` + slepen draait en kantelt, op een scherm met **twee vingers**
+- **Slepen** verschuift, **scrollen** of knijpen zoomt
+- **Hoogte** overdrijft het reliëf; 1,5× is de gewone waarde voor 3D-kaarten, omdat hoogte op een scherm
+  vlakker oogt dan in het echt
+- `Beginstand` legt de hele route weer in beeld, `Noorden` draait het noorden naar boven
+- Wijs de route aan en je ziet de hoogte, de afgelegde afstand en de dag
 
-#### Het landschap erbij
-Met **Terrein** haalt de app het hoogtemodel van de streek op en legt ze je route daar overheen. Je ziet dan in
-welk dal je loopt, over welke pas je moet en wat er links en rechts van het pad ligt - en de route verdwijnt
-netjes achter een bergrug als ze daar echt achter ligt.
+Het reliëf komt van de [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) van AWS Open Data
+(SRTM, EU-DEM en andere openbare modellen). De hoogtes in het leesvenstertje komen niet daarvandaan maar uit je
+eigen GPX-bestand, net als overal elders in de app.
 
-De hoogtes komen van de [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) van AWS Open Data
-(SRTM, EU-DEM en andere openbare modellen). Dat gaat over het net, dus de eerste keer heb je verbinding nodig;
-daarna blijven de tegels in je browser staan en werkt die streek ook offline. Hoeveel detail je krijgt hangt af
-van de lengte van je route: voor een dagtocht wordt het model fijner opgehaald dan voor een tocht van honderd
-kilometer.
-
-De lijn zelf blijft op de hoogtes uit je GPX-bestand liggen, en ook de cijfers in het leesvenstertje komen
-daarvandaan. Hoogtemodel en GPX lopen makkelijk tientallen meters uiteen; waar het model hoger uitkomt dan je
-spoor, legt de app de lijn bovenop het terrein in plaats van erin.
+De tegels gaan over het net, dus de eerste keer heb je verbinding nodig. De hoogtetegels blijven daarna in je
+browser staan, en de kaarttegels komen uit je offline-gebieden. Heb je de streek via **Offline** binnengehaald,
+dan werkt de 3D-weergave daar dus ook zonder bereik.
 
 ### 8. Onderweg
 **GPS** toont je positie met een nauwkeurigheidscirkel, **Volgen** laat de kaart meebewegen. Onderaan verschijnt hoever het nog is tot het volgende punt op je route, en of je offline bent.
@@ -130,8 +125,8 @@ De grenzen schuiven mee met je trainingsniveau:
 
 - Pure HTML/CSS/JavaScript, geen frameworks en geen buildstap
 - [Leaflet.js](https://leafletjs.com/) met OpenStreetMap-tegels
-- De 3D-weergave tekent zelf op een canvas, zonder extra bibliotheek
-- Hoogtemodel uit de Terrain Tiles van AWS Open Data (terrarium-PNG's), ontcijferd en bewaard in IndexedDB
+- [MapLibre GL](https://maplibre.org/) voor de 3D-weergave, met de Terrain Tiles van AWS Open Data als reliëf
+- De tegels voor die weergave lopen via een eigen protocol, zodat ze eerst uit IndexedDB komen
 - IndexedDB voor offline tegels en de automatisch bewaarde sessie
 - localStorage voor instellingen
 - Service worker voor de app zelf (relatieve paden, werkt dus ook onder een submap zoals GitHub Pages)

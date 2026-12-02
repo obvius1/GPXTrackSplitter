@@ -981,16 +981,14 @@ input[type="range"] {
 }
 .view3d[hidden] { display: none; }
 
-.view3d-canvas {
+.view3d-map {
     position: absolute;
     inset: 0;
-    width: 100%;
-    height: 100%;
-    display: block;
-    touch-action: none;
-    cursor: grab;
 }
-.view3d.dragging .view3d-canvas { cursor: grabbing; }
+
+/* De kompasknop van de kaart onder de sluitknop door laten zakken */
+.view3d .maplibregl-ctrl-top-right { top: 54px; }
+.view3d .maplibregl-ctrl-bottom-right { z-index: 1; }
 
 /* Kop */
 .view3d-top {
@@ -1029,7 +1027,7 @@ input[type="range"] {
     justify-content: space-between;
     gap: 12px;
     padding: 12px;
-    padding-bottom: max(12px, env(safe-area-inset-bottom));
+    padding-bottom: calc(max(12px, env(safe-area-inset-bottom)) + 22px);
     pointer-events: none;
 }
 .view3d-bottom > * { pointer-events: auto; }
@@ -1091,40 +1089,41 @@ input[type="range"] {
     line-height: 1.4;
 }
 
-.view3d-status {
-    font-size: 11px;
-    color: var(--text-muted);
-    line-height: 1.4;
-}
-.view3d-status:empty { display: none; }
-
-.view3d-buttons .btn[aria-pressed="true"] {
-    color: var(--accent-text);
-    background: var(--accent);
-    border-color: transparent;
-}
-
 /* Leesvenstertje bij het punt onder de muis */
-.view3d-tip {
-    position: absolute;
-    z-index: 2;
-    padding: 6px 9px;
+.v3d-readout .maplibregl-popup-content {
+    padding: 5px 9px;
     font-size: 12px;
     line-height: 1.35;
     white-space: nowrap;
-    color: var(--text);
-    background: var(--surface-glass);
-    -webkit-backdrop-filter: blur(10px);
-    backdrop-filter: blur(10px);
-    border: 1px solid var(--border);
+    color: #0f172a;
+    background: rgba(255, 255, 255, .94);
     border-radius: var(--r-sm);
     box-shadow: var(--shadow-md);
-    transform: translate(-50%, -140%);
-    pointer-events: none;
 }
-.view3d-tip[hidden] { display: none; }
-.view3d-tip strong { font-weight: 650; }
-.view3d-tip .tip-meta { color: var(--text-muted); }
+.v3d-readout .maplibregl-popup-tip { display: none; }
+.v3d-readout strong { font-weight: 650; }
+
+/* Punten op de 3D-kaart */
+.v3d-pin {
+    display: grid;
+    place-items: center;
+    width: 26px; height: 26px;
+    font-size: 14px;
+    background: #fff;
+    border: 1px solid rgba(15, 23, 42, .25);
+    border-radius: 50%;
+    box-shadow: 0 2px 5px rgba(15, 23, 42, .35);
+    cursor: default;
+}
+
+.v3d-end {
+    width: 14px; height: 14px;
+    border: 2.5px solid #fff;
+    border-radius: 50%;
+    box-shadow: 0 1px 4px rgba(15, 23, 42, .5);
+}
+.v3d-end.start { background: #16a34a; }
+.v3d-end.finish { background: #dc2626; }
 
 .view3d-empty {
     position: absolute;
